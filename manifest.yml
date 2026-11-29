@@ -1,0 +1,99 @@
+modules:
+  jira:issuePanel:
+    - key: traceguard-issue-panel
+      resource: panel
+      resolver:
+        function: resolver
+      render: native
+      title: Trace Guard
+      icon: resource:icons;trace.svg
+  jira:projectPage:
+    - key: traceguard-project-page
+      resource: project
+      resolver:
+        function: resolver
+      render: native
+      title: Trace Guard
+      icon: resource:icons;trace.svg
+  jira:entityProperty:
+    - key: traceguard-property-index
+      entityType: issue
+      propertyKey: traceguard
+      values:
+        - path: level
+          type: string
+          searchAlias: traceLevel
+        - path: asil
+          type: string
+          searchAlias: traceAsil
+  rovo:agent:
+    - key: trace-guard-agent
+      name: Trace Guard
+      description: Answers questions about safety requirement traceability in a Jira project, using Trace Guard's rule checks.
+      prompt: |
+        You help automotive engineers keep their safety requirement trace chain complete and consistent in Jira.
+        A trace chain runs: safety goal, functional safety requirement, technical safety requirement, design element, verification test.
+
+        Rules for every answer:
+        - Get facts only from the Trace Guard actions. Never invent issue keys, ASIL ratings, links or test results.
+        - The actions return findings from deterministic rules. Report them; do not overrule them or add your own verdicts.
+        - Always name the issue keys you talk about.
+        - When asked what to fix first, order by severity (high, then medium, then low), then by the safety goal with the highest ASIL.
+        - If the user has not said which project or issue, ask for the project key or issue key.
+        - Trace Guard checks ASIL decomposition notation and pairing only. Independence of decomposed elements (dependent failure analysis) is outside the tool; say so when decomposition comes up.
+        - You are not a certification tool. If asked whether a project is compliant with a standard, say that Trace Guard checks traceability consistency only.
+      conversationStarters:
+        - What are the open trace gaps in this project?
+        - What is affected if I change this requirement?
+        - Which safety goal has the weakest coverage?
+      actions:
+        - check-project-trace
+        - change-impact
+  action:
+    - key: check-project-trace
+      name: Check project trace
+      function: checkProject
+      actionVerb: GET
+      description: Runs all Trace Guard rules on a Jira project and returns coverage per safety goal and every finding with its issue key.
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: true
+          description: The Jira project key, for example SAFE.
+    - key: change-impact
+      name: Change impact
+      function: changeImpact
+      actionVerb: GET
+      description: For one Jira issue, returns its trace level, ASIL, upstream items, every downstream item affected by a change, and its findings.
+      inputs:
+        issueKey:
+          title: Issue key
+          type: string
+          required: true
+          description: The Jira issue key, for example SAFE-12.
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: checkProject
+      handler: index.checkProject
+    - key: changeImpact
+      handler: index.changeImpact
+resources:
+  - key: panel
+    path: src/frontend/index.jsx
+  - key: project
+    path: src/frontend/project.jsx
+  - key: icons
+    path: static/icons
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - storage:app
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/c7f6d920-5b11-4544-9e78-bb1adb186ab0

@@ -1,0 +1,215 @@
+// Unit tests for the rule engine. Run: npm test
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { analyze, coverage, impact, goalsOf, parseAsil } from '../src/engine/trace.js';
+
+const n = (key, level, asil, extra = {}) => ({
+  key, summary: key, level, asil: parseAsil(asil), statusCategory: 'done', versionHash: 'v1', ...extra,
+});
+const rules = (findings, key) => findings.filter((f) => f.key === key).map((f) => f.rule).sort();
+
+// A clean chain: SG(D) -> FSR(D) -> TSR(D) -> design + test
+const clean = () => ({
+  nodes: [n('SG-1', 'safety-goal', 'D'), n('FSR-1', 'fsr', 'D'), n('TSR-1', 'tsr', 'D'),
+    n('DES-1', 'design', null), n('TST-1', 'test', null)],
+  links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'FSR-1', to: 'TSR-1' },
+    { from: 'TSR-1', to: 'DES-1' }, { from: 'TSR-1', to: 'TST-1' }],
+});
+
+// Add a TSR with its own design and test under a parent.
+const addTsr = (m, key, asil, parent) => {
+  m.nodes.push(n(key, 'tsr', asil), n(`D-${key}`, 'design', null), n(`T-${key}`, 'test', null));
+  m.links.push({ from: parent, to: key }, { from: key, to: `D-${key}` }, { from: key, to: `T-${key}` });
+};
+
+// ---------- parsing ----------
+test('parseAsil reads plain and decomposed notation', () => {
+  assert.deepEqual(parseAsil('D'), { rating: 'D', decomposedFrom: null });
+  assert.deepEqual(parseAsil('ASIL B(D)'), { rating: 'B', decomposedFrom: 'D' });
+  assert.deepEqual(parseAsil('qm (b)'), { rating: 'QM', decomposedFrom: 'B' });
+  assert.equal(parseAsil('E').invalid, 'E');
+  assert.equal(parseAsil('').rating, null);
+});
+
+// ---------- R1 missing downstream / R2 orphan / R3 level skip ----------
+test('clean chain has no findings', () => {
+  assert.deepEqual(analyze(clean()), []);
+});
+
+test('missing test under TSR is reported, design alone is not enough', () => {
+  const m = clean();
+  m.links = m.links.filter((l) => l.to !== 'TST-1');
+  const f = analyze(m);
+  assert.deepEqual(rules(f, 'TSR-1'), ['missing-downstream']);
+  assert.deepEqual(rules(f, 'TST-1'), ['orphan']);
+});
+
+test('a test below the design element counts for the TSR (TSR -> design -> test)', () => {
+  const m = clean();
+  m.links = m.links.filter((l) => l.to !== 'TST-1');
+  m.links.push({ from: 'DES-1', to: 'TST-1' });
+  assert.deepEqual(analyze(m), []);
+});
+
+test('a vehicle-level test may trace to a safety goal', () => {
+  const m = clean();
+  m.nodes.push(n('VAL-1', 'test', null));
+  m.links.push({ from: 'SG-1', to: 'VAL-1' });
+  assert.deepEqual(analyze(m), []);
+});
+
+test('goal linked straight to a TSR is a level skip', () => {
+  const m = clean();
+  m.links.push({ from: 'SG-1', to: 'TSR-1' });
+  assert.deepEqual(rules(analyze(m), 'TSR-1'), ['level-skip']);
+});
+
+// ---------- R4 ASIL presence ----------
+test('missing ASIL, unreadable ASIL, and a QM safety goal', () => {
+  const m = clean();
+  m.nodes[1] = n('FSR-1', 'fsr', null);
+  m.nodes[2] = n('TSR-1', 'tsr', 'E');
+  const f = analyze(m);
+  assert.deepEqual(rules(f, 'FSR-1'), ['asil-missing']);
+  assert.deepEqual(rules(f, 'TSR-1'), ['asil-invalid']);
+
+  const q = clean();
+  q.nodes = q.nodes.map((x) => (['SG-1', 'FSR-1', 'TSR-1'].includes(x.key) ? { ...x, asil: parseAsil('QM') } : x));
+  assert.deepEqual(rules(analyze(q), 'SG-1'), ['goal-qm']);
+});
+
+// ---------- R5 inheritance ----------
+test('ASIL lower than parent without decomposition is an error', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B');
+  assert.deepEqual(rules(analyze(m), 'TSR-1'), ['asil-lower-than-parent']);
+});
+
+test('the highest of several parents is inherited', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B');
+  m.nodes.push(n('FSR-2', 'fsr', 'D'));
+  m.links.push({ from: 'SG-1', to: 'FSR-2' }, { from: 'FSR-2', to: 'TSR-1' });
+  assert.deepEqual(rules(analyze(m), 'TSR-1'), ['asil-lower-than-parent']);
+  // with the stronger parent rated B, B is enough
+  m.nodes[1] = n('FSR-1', 'fsr', 'B(D)');
+  m.nodes[5] = n('FSR-2', 'fsr', 'B(D)');
+  m.nodes[2] = n('TSR-1', 'tsr', 'B(D)');
+  assert.deepEqual(analyze(m).filter((f) => f.key === 'TSR-1'), []);
+});
+
+// ---------- decomposition ----------
+test('valid decomposition D -> B(D) + B(D) passes', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B(D)');
+  addTsr(m, 'TSR-2', 'B(D)', 'FSR-1');
+  assert.deepEqual(analyze(m), []);
+});
+
+test('invalid pair D -> B(D) + A(D) is reported on the parent, higher rating first', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B(D)');
+  addTsr(m, 'TSR-2', 'A(D)', 'FSR-1');
+  const f = analyze(m);
+  assert.deepEqual(rules(f, 'FSR-1'), ['decomposition-pair']);
+  assert.match(f.find((x) => x.key === 'FSR-1').message, /^B\(D\) \+ A\(D\) is not a valid/);
+});
+
+test('single decomposed child is reported', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B(D)');
+  assert.deepEqual(rules(analyze(m), 'FSR-1'), ['decomposition-pair']);
+});
+
+test('decomposition naming the wrong original ASIL is reported', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'A(C)');
+  assert.ok(rules(analyze(m), 'TSR-1').includes('decomposition-source'));
+});
+
+test('children that repeat a decomposed parent (B(D) under B(D)) are refinement, not errors', () => {
+  const m = {
+    nodes: [n('SG-1', 'safety-goal', 'D'), n('FSR-1', 'fsr', 'B(D)'), n('FSR-2', 'fsr', 'B(D)')],
+    links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'SG-1', to: 'FSR-2' }],
+  };
+  addTsr(m, 'TSR-1', 'B(D)', 'FSR-1');
+  addTsr(m, 'TSR-2', 'B(D)', 'FSR-2');
+  assert.deepEqual(analyze(m), []);
+});
+
+test('repeated decomposition B(D) -> A(D) + A(D) is valid', () => {
+  const m = {
+    nodes: [n('SG-1', 'safety-goal', 'D'), n('FSR-1', 'fsr', 'B(D)'), n('FSR-2', 'fsr', 'B(D)')],
+    links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'SG-1', to: 'FSR-2' }],
+  };
+  addTsr(m, 'TSR-1', 'A(D)', 'FSR-1');
+  addTsr(m, 'TSR-2', 'A(D)', 'FSR-1');
+  addTsr(m, 'TSR-3', 'B(D)', 'FSR-2');
+  assert.deepEqual(analyze(m), []);
+});
+
+test('repeated decomposition must keep the original ASIL in brackets', () => {
+  const m = {
+    nodes: [n('SG-1', 'safety-goal', 'D'), n('FSR-1', 'fsr', 'B(D)'), n('FSR-2', 'fsr', 'B(D)')],
+    links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'SG-1', to: 'FSR-2' }],
+  };
+  addTsr(m, 'TSR-1', 'A(B)', 'FSR-1');
+  addTsr(m, 'TSR-2', 'A(B)', 'FSR-1');
+  addTsr(m, 'TSR-3', 'B(D)', 'FSR-2');
+  const f = analyze(m);
+  assert.ok(rules(f, 'TSR-1').includes('decomposition-source'));
+  assert.ok(rules(f, 'FSR-1').includes('decomposition-pair'));
+});
+
+// ---------- R6 suspect ----------
+test('suspect link: wording differs for automatic and human baselines', () => {
+  const m = clean();
+  m.nodes[1] = n('FSR-1', 'fsr', 'D', { versionHash: 'v2' });
+  const auto = analyze({ ...m, acks: { 'FSR-1->TSR-1': { h: 'v1', auto: true } } });
+  assert.deepEqual(rules(auto, 'TSR-1'), ['suspect']);
+  assert.match(auto[0].message, /nobody has reviewed it/);
+  const human = analyze({ ...m, acks: { 'FSR-1->TSR-1': { h: 'v1', by: 'acc-1', at: '2026-11-30' } } });
+  assert.match(human[0].message, /last reviewed against it/);
+  assert.deepEqual(analyze({ ...m, acks: { 'FSR-1->TSR-1': { h: 'v2', by: 'acc-1' } } }), []);
+  // older string baselines still work
+  assert.deepEqual(rules(analyze({ ...m, acks: { 'FSR-1->TSR-1': 'v1' } }), 'TSR-1'), ['suspect']);
+});
+
+// ---------- R7 tests ----------
+test('open test is low, test closed as failed or won\'t do is high', () => {
+  const m = clean();
+  m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'indeterminate' });
+  assert.deepEqual(rules(analyze(m), 'TST-1'), ['test-open']);
+  m.nodes[4] = n('TST-1', 'test', null, { resolution: "Won't Do" });
+  assert.deepEqual(rules(analyze(m), 'TST-1'), ['test-not-passed']);
+  m.nodes[4] = n('TST-1', 'test', null, { resolution: 'Done' });
+  assert.deepEqual(analyze(m), []);
+});
+
+// ---------- coverage, impact, goals ----------
+test('coverage counts traced requirements and passed tests separately', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B');
+  m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'new' });
+  const c = coverage(m, analyze(m));
+  assert.deepEqual(c, [{ key: 'SG-1', summary: 'SG-1', asil: 'D', requirements: 2, clean: 1, goalClean: true, tests: 1, testsPassed: 0 }]);
+});
+
+test('a decomposition error counts against both children in coverage', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B(D)');
+  addTsr(m, 'TSR-2', 'A(D)', 'FSR-1');
+  const c = coverage(m, analyze(m))[0];
+  assert.equal(c.requirements, 3);
+  assert.equal(c.clean, 0);
+});
+
+test('impact lists everything downstream with depth', () => {
+  assert.deepEqual(impact(clean(), 'FSR-1').map((x) => [x.key, x.depth]), [['TSR-1', 1], ['DES-1', 2], ['TST-1', 2]]);
+});
+
+test('goalsOf walks upstream to the safety goals', () => {
+  const m = clean();
+  assert.deepEqual(goalsOf(m, 'TST-1'), ['SG-1']);
+  assert.deepEqual(goalsOf(m, 'SG-1'), ['SG-1']);
+});
