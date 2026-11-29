@@ -2,7 +2,7 @@
  * Fictional demo safety case for made-up vehicle features: a power seat, its backrest lock and a brake light.
  * Nothing here comes from a real vehicle, supplier or company. The ratings are invented for the demo.
  *
- * Deliberate gaps (five of the twelve rules show up right away; the suspect rule appears after you edit a parent):
+ * Deliberate gaps (five of the fifteen rules show up right away; the suspect rule appears after you edit a parent):
  *  - TSR-PS-3 has ASIL A under an ASIL C requirement with no decomposition, and no test
  *  - TSR-BR-1 / TSR-BR-2 split ASIL D into B(D) + A(D), which is not a valid pair
  *  - TST-BL-2 is a test with no parent

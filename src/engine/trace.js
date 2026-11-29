@@ -50,8 +50,8 @@ export const ALLOWED_UPSTREAM = {
 
 const RANK = { QM: 0, A: 1, B: 2, C: 3, D: 4 };
 
-// Jira resolutions that close a test without it passing.
-const NOT_PASSED = /won.?t|duplicate|cannot|fail|reject|abandon|obsolete/i;
+// Jira resolutions that close a test without it passing (whole names, not substrings).
+const NOT_PASSED = /^(won'?t do|won'?t fix|duplicate|cannot reproduce|incomplete|failed|fail|rejected|declined|abandoned|obsolete|not done)$/i;
 
 // Valid decomposition pairs (public, commonly published scheme).
 // Key: the rating being decomposed. Value: allowed unordered pairs of child ratings.
@@ -123,6 +123,27 @@ function inheritsDecomposed(child, parent) {
     && child.asil.rating === parent.asil.rating);
 }
 
+/**
+ * Verification tests that belong to a technical safety requirement: tests linked to it directly,
+ * and tests below one of its design elements when no other TSR shares that design element.
+ * A test reached only through a shared design element does not count, so one test cannot
+ * silently verify two requirements.
+ */
+export function ownTests(tsrKey, g) {
+  const out = [];
+  for (const k of g.down.get(tsrKey)) {
+    const c = g.byKey.get(k);
+    if (c.level === 'test') out.push(c);
+    if (c.level === 'design') {
+      const tsrParents = g.up.get(k).filter((u) => g.byKey.get(u).level === 'tsr');
+      if (tsrParents.length === 1) {
+        for (const t of g.down.get(k)) if (g.byKey.get(t).level === 'test') out.push(g.byKey.get(t));
+      }
+    }
+  }
+  return [...new Map(out.map((t) => [t.key, t])).values()];
+}
+
 /** Every node below a key, at any depth. */
 export function descendants(key, g) {
   const out = [];
@@ -142,6 +163,16 @@ function pairMatches(pair, a, b) {
   return (pair[0] === a && pair[1] === b) || (pair[0] === b && pair[1] === a);
 }
 
+/**
+ * A decomposition is valid when it matches one of the listed pairs, or a scheme resulting in
+ * higher ASILs (each part at least as high as its counterpart in a listed pair), as the public
+ * standard text allows. Example under D: C(D) + B(D) covers the C + A pair.
+ */
+function pairCovers(pair, a, b) {
+  const ge = (x, y) => RANK[x] >= RANK[y];
+  return (ge(a, pair[0]) && ge(b, pair[1])) || (ge(a, pair[1]) && ge(b, pair[0]));
+}
+
 export function analyze({ nodes, links, acks = {} }) {
   const g = indexGraph(nodes, links);
   const findings = [];
@@ -155,7 +186,7 @@ export function analyze({ nodes, links, acks = {} }) {
     // R1 missing downstream trace. A design element must be a direct child;
     // a verification test may also sit further down (TSR -> design -> test).
     for (const group of REQUIRED_DOWNSTREAM[n.level] || []) {
-      const pool = group.includes('test') ? descendants(n.key, g) : downs;
+      const pool = group.includes('test') ? ownTests(n.key, g) : downs;
       if (!pool.some((d) => group.includes(d.level))) {
         add('missing-downstream', 'high', n.key, [],
           `${LEVEL_LABELS[n.level]} has no linked ${group.map((x) => LEVEL_LABELS[x].toLowerCase()).join(' or ')}.`);
@@ -264,7 +295,10 @@ export function analyze({ nodes, links, acks = {} }) {
       .filter((c) => c.asil && c.asil.decomposedFrom);
     const newParts = decomposed.filter((c) => !inheritsDecomposed(c, parent));
     if (newParts.length === 0) continue; // only refinement below this parent
-    const split = decomposed
+    // A child that repeats the parent's notation is part of the split only when it is needed to
+    // complete a pair (B(D) -> B(D) + QM(D)); next to a full pair it is plain refinement.
+    const refining = decomposed.filter((c) => inheritsDecomposed(c, parent));
+    const split = (newParts.length === 1 ? [...newParts, ...refining] : newParts)
       // Stable order for messages: higher rating first, then issue key.
       .sort((x, y) => RANK[y.asil.rating] - RANK[x.asil.rating] || x.key.localeCompare(y.key, 'en', { numeric: true }));
     const original = originalAsil(parent);
@@ -280,17 +314,18 @@ export function analyze({ nodes, links, acks = {} }) {
     if (!sameSource) {
       add('decomposition-pair', 'high', parent.key, keys,
         `${written}: both parts of a decomposition must name the original ASIL ${original}.`);
-    } else if (!pairs.some((p) => pairMatches(p, split[0].asil.rating, split[1].asil.rating))) {
+    } else if (!pairs.some((p) => pairCovers(p, split[0].asil.rating, split[1].asil.rating))) {
       add('decomposition-pair', 'high', parent.key, keys,
         `${written} is not a valid decomposition of ASIL ${formatAsil(parent.asil)}.`);
     } else {
-      // A valid pair: the two parts should be realised by different elements.
-      // Trace Guard cannot judge independence, but a shared child is a structural signal worth checking.
-      const below = split.map((c) => new Set(descendants(c.key, g).map((d) => d.key)));
+      // A valid pair should be realised by different elements. A design element or requirement
+      // shared by both parts means the decomposition does not rest on separate elements (high).
+      // A shared verification test is normal (one integration test may cover both) and is ignored.
+      const below = split.map((c) => new Set(descendants(c.key, g).filter((d) => d.level !== 'test').map((d) => d.key)));
       const shared = [...below[0]].filter((k) => below[1].has(k)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
       if (shared.length) {
-        add('decomposition-shared', 'medium', parent.key, [...keys, ...shared],
-          `${written}: both parts trace to ${shared.join(', ')}. Decomposed parts are meant to be independent; check that sharing these items is covered by your dependent failure analysis.`);
+        add('decomposition-shared', 'high', parent.key, [...keys, ...shared],
+          `${written}: both parts are allocated to ${shared.join(', ')}. A decomposition needs the parts on sufficiently independent elements; give each part its own element or record the decomposition differently.`);
       }
     }
   }
@@ -312,16 +347,19 @@ export function coverage({ nodes, links }, findings) {
   for (const f of findings) {
     if (f.severity !== 'high' || f.rule === 'test-not-passed') continue;
     problemKeys.add(f.key);
-    if (f.rule === 'decomposition-pair') (f.related || []).forEach((k) => problemKeys.add(k));
+    if (['decomposition-pair', 'decomposition-shared'].includes(f.rule)) (f.related || []).forEach((k) => problemKeys.add(k));
   }
-  const notPassed = new Set(findings.filter((f) => ['test-open', 'test-not-passed'].includes(f.rule)).map((f) => f.key));
-  const isVerified = (tsr) => descendants(tsr.key, g).some((d) => d.level === 'test' && !notPassed.has(d.key));
+  // Verified means a recorded pass. A test that is done in Jira but has no result is "completed,
+  // no result" and is counted separately, because a closed ticket is not evidence of a pass.
+  const passed = (t) => t.result === 'pass';
+  const completedNoResult = (t) => !t.result && t.statusCategory === 'done' && !(t.resolution && NOT_PASSED.test(t.resolution));
   return nodes
     .filter((n) => n.level === 'safety-goal')
     .map((goal) => {
       const below = descendants(goal.key, g);
       const reqs = below.filter((n) => ['fsr', 'tsr'].includes(n.level));
       const tsrs = below.filter((n) => n.level === 'tsr');
+      const verified = tsrs.filter((t) => ownTests(t.key, g).some(passed));
       return {
         key: goal.key,
         summary: goal.summary,
@@ -330,7 +368,9 @@ export function coverage({ nodes, links }, findings) {
         clean: reqs.filter((n) => !problemKeys.has(n.key)).length,
         goalClean: !problemKeys.has(goal.key),
         tsrs: tsrs.length,
-        tsrsVerified: tsrs.filter(isVerified).length,
+        tsrsVerified: verified.length,
+        tsrsVerifiedWithFindings: verified.filter((t) => problemKeys.has(t.key)).length,
+        tsrsCompletedNoResult: tsrs.filter((t) => !verified.includes(t) && ownTests(t.key, g).some(completedNoResult)).length,
       };
     });
 }

@@ -24,11 +24,16 @@ import { LEVELS, parseAsil } from '../engine/trace.js';
 
 export const PROPERTY_KEY = 'traceguard';
 const MAX_ISSUES = 1000;
+const MAX_NEW_BASELINES = 250;
 const ISSUE_FIELDS = ['summary', 'description', 'status', 'resolution', 'issuelinks', 'issuetype', 'project'];
 const TEST_RESULTS = ['pass', 'fail', ''];
 
-// Default: link types that never mean "this traces to that". Everything else counts.
+// Default trace link types, chosen conservatively: only names that mean a trace relation.
+// Project and Jira admins can pick other types on the project page.
+export const DEFAULT_TRACE_LINK = /relat|trace|verif|implement|satisf|refin|deriv|cover/i;
+// Never trace links, even if a name above would match (for example "is cloned by relates").
 export const NON_TRACE_LINK = /block|duplicat|clone|split/i;
+const isDefaultTrace = (name) => DEFAULT_TRACE_LINK.test(name || '') && !NON_TRACE_LINK.test(name || '');
 
 async function request(asWho, method, path, body) {
   const res = await asWho.requestJira(path, {
@@ -95,7 +100,7 @@ export async function saveSettings(projectKey, traceLinkTypes) {
 
 export async function listLinkTypes() {
   const res = await jira('GET', route`/rest/api/3/issueLinkType`);
-  return (res.issueLinkTypes || []).map((t) => ({ name: t.name, defaultTrace: !NON_TRACE_LINK.test(t.name) }));
+  return (res.issueLinkTypes || []).map((t) => ({ name: t.name, defaultTrace: isDefaultTrace(t.name) }));
 }
 
 function linkTypeFilter(settings) {
@@ -103,7 +108,7 @@ function linkTypeFilter(settings) {
     const allowed = new Set(settings.traceLinkTypes);
     return (name) => allowed.has(name);
   }
-  return (name) => !NON_TRACE_LINK.test(name || '');
+  return isDefaultTrace;
 }
 
 // ---------- reading the project ----------
@@ -234,7 +239,9 @@ export async function loadProject(projectKey, options = {}) {
   const acks = await loadAcks(projectKey);
   if (createBaselines) {
     const now = new Date().toISOString();
-    const missing = links.filter((l) => !acks[`${l.from}->${l.to}`]);
+    // At most MAX_NEW_BASELINES writes per request keeps a first open of a large project inside
+    // the resolver time limit; the remaining links get their baseline on the next open.
+    const missing = links.filter((l) => !acks[`${l.from}->${l.to}`]).slice(0, MAX_NEW_BASELINES);
     await inBatches(missing, 10, async (l) => {
       const value = { h: byKey.get(l.from).versionHash, auto: true, at: now };
       acks[`${l.from}->${l.to}`] = value;
@@ -268,10 +275,28 @@ export async function acknowledge(projectKey, from, to, accountId) {
 
 // ---------- classification ----------
 
-const clsKey = (issueKey) => `cls:${issueKey}`;
+// One key per change (cls:<issue>:<timestamp>), so concurrent saves never overwrite each other.
+const clsPrefix = (issueKey) => `cls:${issueKey}:`;
 
-export async function getHistory(issueKey) {
-  return (await kvs.get(clsKey(issueKey))) || [];
+export async function getHistory(issueKey, limit = 20) {
+  const entries = [];
+  let cursor;
+  do {
+    let q = kvs.query().where('key', WhereConditions.beginsWith(clsPrefix(issueKey))).limit(100);
+    if (cursor) q = q.cursor(cursor);
+    const page = await q.getMany();
+    entries.push(...(page.results || []).map((r) => r.value));
+    cursor = page.nextCursor;
+  } while (cursor);
+  // Entries written by an earlier version were kept as one list under cls:<issue>.
+  const legacy = await kvs.get(`cls:${issueKey}`);
+  if (Array.isArray(legacy)) entries.push(...legacy);
+  return entries.sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, limit);
+}
+
+async function appendHistory(issueKey, entry) {
+  const stamp = entry.at.replace(/[^0-9]/g, '');
+  await kvs.set(`${clsPrefix(issueKey)}${stamp}${Math.floor(Math.random() * 1000)}`, entry);
 }
 
 /** Save level / ASIL / test result and append the change to the issue's classification history. */
@@ -286,24 +311,30 @@ export async function setClassification(issueKey, level, asil, result, accountId
     result: level === 'test' && TEST_RESULTS.includes(result) ? result : '',
   };
   const before = await getIssueBasics(issueKey);
+  // Make sure every link below this issue has a baseline of its current version first,
+  // so an ASIL change made here shows up as a suspect link on the children.
+  if (before.level) await loadProject(before.projectKey);
   await jira('PUT', route`/rest/api/3/issue/${issueKey}/properties/${PROPERTY_KEY}`, value);
-  const history = await getHistory(issueKey);
-  history.unshift({
+  await appendHistory(issueKey, {
     by: accountId || 'unknown',
     at: new Date().toISOString(),
     from: before.level ? { level: before.level, asil: before.asil, result: before.result } : null,
     to: value,
   });
-  await kvs.set(clsKey(issueKey), history.slice(0, 50));
 }
 
 /** Take an issue out of the trace (deletes its property; history keeps the removal). */
 export async function removeClassification(issueKey, accountId) {
   const before = await getIssueBasics(issueKey);
   await jira('DELETE', route`/rest/api/3/issue/${issueKey}/properties/${PROPERTY_KEY}`);
-  const history = await getHistory(issueKey);
-  history.unshift({ by: accountId || 'unknown', at: new Date().toISOString(), from: before.level ? { level: before.level, asil: before.asil, result: before.result } : null, to: null });
-  await kvs.set(clsKey(issueKey), history.slice(0, 50));
+  await appendHistory(issueKey, { by: accountId || 'unknown', at: new Date().toISOString(), from: before.level ? { level: before.level, asil: before.asil, result: before.result } : null, to: null });
+  // Review baselines of links to or from this issue no longer apply.
+  const acks = await loadAcks(before.projectKey);
+  const stale = Object.keys(acks).filter((id) => id.split('->').includes(issueKey));
+  await inBatches(stale, 10, (id) => {
+    const [from, to] = id.split('->');
+    return kvs.delete(ackKey(before.projectKey, from, to));
+  });
 }
 
 export async function getIssueBasics(issueKey) {

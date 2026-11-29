@@ -50,3 +50,7 @@ Thumbs.db
 
 
 /.forge/
+
+# internal gate records
+*.gate.json
+*.gate.md

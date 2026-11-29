@@ -204,6 +204,10 @@ const App = () => {
   if (!report && !error) return <Spinner label="Checking trace chain" />;
   if (!report) return <SectionMessage appearance="error"><Text>{error}</Text></SectionMessage>;
 
+  if (!report.classified && !report.canEdit) {
+    return <Text>This issue is not part of a safety trace. Someone who can edit it can classify it for Trace Guard.</Text>;
+  }
+
   if (!report.classified || editing) {
     return (
       <Stack space="space.200">

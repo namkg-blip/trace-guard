@@ -192,17 +192,25 @@ test('coverage counts traced requirements and passed tests separately', () => {
   m.nodes[2] = n('TSR-1', 'tsr', 'B');
   m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'new' });
   const c = coverage(m, analyze(m));
-  assert.deepEqual(c, [{ key: 'SG-1', summary: 'SG-1', asil: 'D', requirements: 2, clean: 1, goalClean: true, tsrs: 1, tsrsVerified: 0 }]);
+  assert.deepEqual(c, [{ key: 'SG-1', summary: 'SG-1', asil: 'D', requirements: 2, clean: 1, goalClean: true, tsrs: 1, tsrsVerified: 0, tsrsVerifiedWithFindings: 0, tsrsCompletedNoResult: 0 }]);
 });
 
 test('a TSR with no test counts as not verified even when every existing test passed', () => {
   const m = clean();
+  m.nodes[4] = n('TST-1', 'test', null, { result: 'pass' });
   addTsr(m, 'TSR-2', 'D', 'FSR-1');
   m.links = m.links.filter((l) => l.to !== 'T-TSR-2');
   m.nodes = m.nodes.filter((x) => x.key !== 'T-TSR-2');
   const c = coverage(m, analyze(m))[0];
   assert.equal(c.tsrs, 2);
   assert.equal(c.tsrsVerified, 1);
+});
+
+test('verified needs a recorded pass; done without a result is counted separately', () => {
+  const m = clean(); // TST-1 is done in Jira, no result recorded
+  const c = coverage(m, analyze(m))[0];
+  assert.equal(c.tsrsVerified, 0);
+  assert.equal(c.tsrsCompletedNoResult, 1);
 });
 
 test('a decomposition error counts against both children in coverage', () => {
@@ -304,4 +312,68 @@ test('ties between equally rated parents are resolved the same way every time', 
   m.nodes.reverse();
   const b = analyze(m).filter((f) => f.key === 'TSR-1');
   assert.deepEqual(a, b);
+});
+
+// ---------- R3 additions ----------
+test('a test reached only through a shared design element does not verify another TSR', () => {
+  // TSR-1 and TSR-2 share DES-X; only TSR-2 has its own test below DES-X? No: the test hangs under DES-X.
+  const m = {
+    nodes: [n('SG-1', 'safety-goal', 'B'), n('FSR-1', 'fsr', 'B'), n('TSR-1', 'tsr', 'B'), n('TSR-2', 'tsr', 'B'),
+      n('DES-X', 'design', null), n('TST-X', 'test', null, { result: 'pass' })],
+    links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'FSR-1', to: 'TSR-1' }, { from: 'FSR-1', to: 'TSR-2' },
+      { from: 'TSR-1', to: 'DES-X' }, { from: 'TSR-2', to: 'DES-X' }, { from: 'DES-X', to: 'TST-X' }],
+  };
+  const f = analyze(m);
+  assert.ok(rules(f, 'TSR-1').includes('missing-downstream'));
+  assert.ok(rules(f, 'TSR-2').includes('missing-downstream'));
+  assert.equal(coverage(m, f)[0].tsrsVerified, 0);
+});
+
+test('decomposed parts sharing only a test are fine; sharing a design element is high', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B(D)');
+  addTsr(m, 'TSR-2', 'B(D)', 'FSR-1');
+  m.links.push({ from: 'TSR-2', to: 'TST-1' });
+  assert.deepEqual(analyze(m), []);
+  m.links.push({ from: 'TSR-2', to: 'DES-1' });
+  const f = analyze(m);
+  assert.deepEqual(rules(f, 'FSR-1'), ['decomposition-shared']);
+  assert.equal(f.find((x) => x.key === 'FSR-1').severity, 'high');
+});
+
+test('a refining child next to a full repeated split is not counted in the pair', () => {
+  const m = {
+    nodes: [n('SG-1', 'safety-goal', 'D'), n('FSR-1', 'fsr', 'B(D)'), n('FSR-2', 'fsr', 'B(D)')],
+    links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'SG-1', to: 'FSR-2' }],
+  };
+  addTsr(m, 'TSR-1', 'A(D)', 'FSR-1');
+  addTsr(m, 'TSR-2', 'A(D)', 'FSR-1');
+  addTsr(m, 'TSR-R', 'B(D)', 'FSR-1');
+  addTsr(m, 'TSR-3', 'B(D)', 'FSR-2');
+  assert.deepEqual(analyze(m), []);
+});
+
+test('resolution names are matched whole, not as substrings', () => {
+  const m = clean();
+  m.nodes[4] = n('TST-1', 'test', null, { resolution: 'Failsafe verified' });
+  assert.deepEqual(analyze(m), []);
+  m.nodes[4] = n('TST-1', 'test', null, { resolution: 'Failed' });
+  assert.deepEqual(rules(analyze(m), 'TST-1'), ['test-not-passed']);
+});
+
+test('a decomposition with higher ratings than a listed pair is accepted (C(D) + B(D) under D)', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'C(D)');
+  addTsr(m, 'TSR-2', 'B(D)', 'FSR-1');
+  assert.deepEqual(analyze(m), []);
+  m.nodes[2] = n('TSR-1', 'tsr', 'QM(D)');
+  m.nodes = m.nodes.map((x) => (x.key === 'TSR-2' ? n('TSR-2', 'tsr', 'B(D)') : x));
+  assert.deepEqual(rules(analyze(m), 'FSR-1'), ['decomposition-pair']);
+});
+
+test('a parent edited before the first baseline is reported with its own wording', () => {
+  const m = clean();
+  const f = analyze({ ...m, acks: { 'FSR-1->TSR-1': { h: 'changed-before-first-baseline', auto: true } } });
+  assert.deepEqual(rules(f, 'TSR-1'), ['suspect']);
+  assert.match(f[0].message, /edited after this link was made/);
 });

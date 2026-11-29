@@ -33,6 +33,10 @@ const LinkSettings = () => {
   if (!open) return <Button appearance="subtle" onClick={() => setOpen(true)}>Trace link types</Button>;
   if (!data) return <Spinner label="Loading link types" />;
   const save = async () => {
+    if (!chosen || chosen.length === 0) {
+      setMsg('Choose at least one link type.');
+      return;
+    }
     try {
       await invoke('saveLinkSettings', { traceLinkTypes: (chosen || []).map((o) => o.value) });
       setMsg('Saved. Press "Re-run checks" to apply.');
@@ -43,7 +47,7 @@ const LinkSettings = () => {
   return (
     <Stack space="space.100">
       <Heading size="small">Trace link types</Heading>
-      <Text>Links of the chosen types count as trace links in this project. By default every type except blocks, duplicates, clones and splits counts.</Text>
+      <Text>Links of the chosen types count as trace links in this project. By default only types whose name means a trace relation count (for example Relates, Verifies, Implements); blocks, duplicates, clones and splits never count.</Text>
       <Select
         isMulti
         options={data.types.map((t) => ({ label: t.name, value: t.name }))}
@@ -53,7 +57,7 @@ const LinkSettings = () => {
       />
       {data.canChange
         ? <Button onClick={save}>Save link types</Button>
-        : <Text>Only project administrators can change this.</Text>}
+        : <Text>Only project or Jira administrators can change this.</Text>}
       {msg && <Text>{msg}</Text>}
     </Stack>
   );
@@ -151,8 +155,12 @@ const App = () => {
             </Inline>
             <Text>Traced: {c.clean} of {c.requirements} requirements below this goal have no high findings{c.goalClean ? '' : '; the goal itself has a high finding'}.</Text>
             <ProgressBar value={c.requirements ? c.clean / c.requirements : 0} appearance={c.clean === c.requirements && c.goalClean ? 'success' : 'default'} />
-            <Text>Verified: {c.tsrsVerified} of {c.tsrs} technical safety requirements below this goal have a passed test (or a completed one, if no result is recorded).</Text>
-            <ProgressBar value={c.tsrs ? c.tsrsVerified / c.tsrs : 0} appearance={c.tsrs > 0 && c.tsrsVerified === c.tsrs ? 'success' : 'default'} />
+            <Text>
+              Verified: {c.tsrsVerified} of {c.tsrs} technical safety requirements below this goal have a test with a recorded pass
+              {c.tsrsVerifiedWithFindings ? ` (${c.tsrsVerifiedWithFindings} of them still have high findings)` : ''}
+              {c.tsrsCompletedNoResult ? `; ${c.tsrsCompletedNoResult} more have a test that is done in Jira but has no recorded result` : ''}.
+            </Text>
+            <ProgressBar value={c.tsrs ? c.tsrsVerified / c.tsrs : 0} appearance={c.tsrs > 0 && c.tsrsVerified === c.tsrs && !c.tsrsVerifiedWithFindings ? 'success' : 'default'} />
           </Box>
         ))}
       </Stack>

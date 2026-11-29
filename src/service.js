@@ -41,7 +41,12 @@ export async function projectReport(projectKey, options = {}) {
   const findings = enrich(analyze(model), model);
   const bySeverity = { high: 0, medium: 0, low: 0 };
   for (const f of findings) bySeverity[f.severity] += 1;
-  const linkAcks = model.links.map((l) => model.acks[`${l.from}->${l.to}`]);
+  // A person's review counts only while it still matches the parent's current version.
+  const parentHash = new Map(model.nodes.map((n) => [n.key, n.versionHash]));
+  const linkAcks = model.links.map((l) => {
+    const a = model.acks[`${l.from}->${l.to}`];
+    return a && typeof a === 'object' && a.h === parentHash.get(l.from) ? a : null;
+  });
   return {
     projectKey,
     truncated: model.truncated,
@@ -65,7 +70,11 @@ function reviewInfo(ack) {
 export async function issueReport(issueKey, options = {}) {
   const basics = await getIssueBasics(issueKey);
   if (!basics.level) {
-    return { issueKey, projectKey: basics.projectKey, classified: false, history: options.withHistory ? await getHistory(issueKey) : [] };
+    return {
+      issueKey, projectKey: basics.projectKey, classified: false,
+      canEdit: options.withPermissions ? await canEditIssue(issueKey) : false,
+      history: options.withHistory ? await getHistory(issueKey, 5) : [],
+    };
   }
 
   // Read this issue directly as well, so a classification saved seconds ago is not lost to index lag.
@@ -94,7 +103,7 @@ export async function issueReport(issueKey, options = {}) {
     asilRaw: basics.asil,
     result: basics.result,
     canEdit: options.withPermissions ? await canEditIssue(issueKey) : false,
-    history: options.withHistory ? (await getHistory(issueKey)).slice(0, 5) : [],
+    history: options.withHistory ? await getHistory(issueKey, 5) : [],
     externalLinks: me ? me.externalLinks : [],
     upstream: model.links.filter((l) => l.to === issueKey).map((l) => ({
       ...describe(l.from), review: reviewInfo(model.acks[`${l.from}->${issueKey}`]),
@@ -117,7 +126,7 @@ export function reportToText(report) {
   ];
   if (report.truncated) lines.push('Note: only the first 1000 classified items were checked, so some links may be missing.');
   for (const c of report.coverage) {
-    lines.push(`Safety goal ${c.key} (ASIL ${c.asil}): ${c.clean} of ${c.requirements} requirements below it have no high findings; ${c.tsrsVerified} of ${c.tsrs} technical safety requirements below it have a passed or completed test.`);
+    lines.push(`Safety goal ${c.key} (ASIL ${c.asil}): ${c.clean} of ${c.requirements} requirements below it have no high findings; ${c.tsrsVerified} of ${c.tsrs} technical safety requirements below it have a test with a recorded pass${c.tsrsVerifiedWithFindings ? ` (${c.tsrsVerifiedWithFindings} of those still have high findings)` : ''}${c.tsrsCompletedNoResult ? `; ${c.tsrsCompletedNoResult} more have a test that is done but has no recorded result` : ''}.`);
   }
   for (const f of report.findings) {
     const goal = f.goals && f.goals.length ? ` Under safety goal ${f.goals.join(', ')}.` : '';

@@ -44,9 +44,9 @@ modules:
         - Trace Guard checks ASIL decomposition notation and pairing only. Independence of decomposed elements (dependent failure analysis) is outside the tool; say so when decomposition comes up.
         - You are not a certification tool. If asked whether a project is compliant with a standard, say that Trace Guard checks traceability consistency only.
       conversationStarters:
-        - What are the open trace gaps in this project?
-        - What is affected if I change this requirement?
-        - Which safety goal has the weakest coverage?
+        - Check the safety trace of a project and tell me what to fix first
+        - What is affected if I change a requirement?
+        - Which requirements are not verified yet?
       actions:
         - check-project-trace
         - change-impact
