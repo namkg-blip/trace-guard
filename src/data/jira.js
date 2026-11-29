@@ -5,9 +5,10 @@
  *  - Level, ASIL and (for tests) result: an issue entity property "traceguard"
  *    ({ level, asil, result }). The manifest indexes it, so JQL works:
  *    issue.property[traceguard].level = "tsr"
- *  - Links: ordinary Jira issue links. By default every link type except blocks, duplicates,
- *    clones and splits counts; a project can choose its own trace link types. Direction is
- *    decided by level (the higher level is upstream).
+ *  - Links: ordinary Jira issue links. By default only link types whose name means a trace
+ *    relation count (Relates, verifies, implements, ...); blocks, duplicates, clones and splits
+ *    never do. A project can choose its own trace link types. Direction is decided by level
+ *    (the higher level is upstream).
  *  - Forge key-value storage, one key per record so concurrent users never overwrite each other:
  *      ack:<project>:<parent>:<child>   review baseline of one trace link
  *      cls:<issue>                      classification history of one issue
@@ -251,6 +252,35 @@ export async function loadProject(projectKey, options = {}) {
   return { nodes, links, acks, truncated, settings };
 }
 
+/**
+ * One issue and the classified issues linked directly to it, as engine nodes and trace links.
+ * Used where the whole project is not needed (saving a classification, recording a review),
+ * so those actions read a handful of issues instead of the project.
+ */
+async function loadNeighbourhood(issueKey) {
+  const me = await jira('GET', route`/rest/api/3/issue/${issueKey}?fields=${ISSUE_FIELDS.join(',')}&properties=${PROPERTY_KEY}`);
+  const projectKey = me.fields.project.key;
+  const settings = await getSettings(projectKey);
+  const otherKeys = [...new Set((me.fields.issuelinks || [])
+    .map((l) => (l.outwardIssue || l.inwardIssue || {}).key)
+    .filter((k) => k && projectOf(k) === projectKey))];
+  let others = [];
+  if (otherKeys.length) {
+    const page = await jira('POST', route`/rest/api/3/search/jql`, {
+      jql: `key in (${otherKeys.map((k) => `"${k}"`).join(',')})`,
+      fields: ISSUE_FIELDS,
+      properties: [PROPERTY_KEY],
+      maxResults: 100,
+    });
+    others = page.issues || [];
+  }
+  const issues = [me, ...others];
+  const nodes = issues.map(toNode).filter((n) => n.level);
+  const byKey = new Map(nodes.map((n) => [n.key, n]));
+  const links = byKey.has(issueKey) ? toLinks([me], byKey, projectKey, linkTypeFilter(settings)) : [];
+  return { projectKey, nodes, byKey, links };
+}
+
 async function canEditIssue(issueKey) {
   const res = await jira('GET', route`/rest/api/3/mypermissions?issueKey=${issueKey}&permissions=EDIT_ISSUES`);
   return Boolean(res.permissions && res.permissions.EDIT_ISSUES && res.permissions.EDIT_ISSUES.havePermission);
@@ -265,11 +295,11 @@ export { canEditIssue };
  */
 export async function acknowledge(projectKey, from, to, accountId) {
   if (!(await canEditIssue(to))) throw new Error(`You need permission to edit ${to} to record a review.`);
-  const model = await loadProject(projectKey);
-  if (!model.links.some((l) => l.from === from && l.to === to)) {
+  const near = await loadNeighbourhood(to);
+  if (!near.links.some((l) => l.from === from && l.to === to)) {
     throw new Error(`${from} is not traced directly above ${to}.`);
   }
-  const parent = model.nodes.find((n) => n.key === from);
+  const parent = near.byKey.get(from);
   await kvs.set(ackKey(projectKey, from, to), { h: parent.versionHash, by: accountId || 'unknown', at: new Date().toISOString() });
 }
 
@@ -311,9 +341,21 @@ export async function setClassification(issueKey, level, asil, result, accountId
     result: level === 'test' && TEST_RESULTS.includes(result) ? result : '',
   };
   const before = await getIssueBasics(issueKey);
-  // Make sure every link below this issue has a baseline of its current version first,
-  // so an ASIL change made here shows up as a suspect link on the children.
-  if (before.level) await loadProject(before.projectKey);
+  if (before.level && before.asil !== value.asil) {
+    // Make sure every link directly below this issue has a baseline of its current version first,
+    // so the ASIL change made here shows up as a suspect link on the children.
+    const near = await loadNeighbourhood(issueKey);
+    const me = near.byKey.get(issueKey);
+    const now = new Date().toISOString();
+    await inBatches(near.links.filter((l) => l.from === issueKey), 10, async (l) => {
+      const key = ackKey(near.projectKey, l.from, l.to);
+      if (!(await kvs.get(key))) await kvs.set(key, { h: me.versionHash, auto: true, at: now });
+    });
+  }
+  if (before.level && before.level !== level) {
+    // A new level changes which way the links point; old baselines no longer apply.
+    await dropBaselines(before.projectKey, issueKey);
+  }
   await jira('PUT', route`/rest/api/3/issue/${issueKey}/properties/${PROPERTY_KEY}`, value);
   await appendHistory(issueKey, {
     by: accountId || 'unknown',
@@ -329,11 +371,15 @@ export async function removeClassification(issueKey, accountId) {
   await jira('DELETE', route`/rest/api/3/issue/${issueKey}/properties/${PROPERTY_KEY}`);
   await appendHistory(issueKey, { by: accountId || 'unknown', at: new Date().toISOString(), from: before.level ? { level: before.level, asil: before.asil, result: before.result } : null, to: null });
   // Review baselines of links to or from this issue no longer apply.
-  const acks = await loadAcks(before.projectKey);
+  await dropBaselines(before.projectKey, issueKey);
+}
+
+async function dropBaselines(projectKey, issueKey) {
+  const acks = await loadAcks(projectKey);
   const stale = Object.keys(acks).filter((id) => id.split('->').includes(issueKey));
   await inBatches(stale, 10, (id) => {
     const [from, to] = id.split('->');
-    return kvs.delete(ackKey(before.projectKey, from, to));
+    return kvs.delete(ackKey(projectKey, from, to));
   });
 }
 
@@ -376,7 +422,7 @@ export async function onIssueUpdated(event) {
   await inBatches([...new Set(others)], 5, async (child) => {
     const existing = await kvs.get(ackKey(projectKey, key, child));
     if (existing) return; // the normal hash comparison already covers it
-    const c = await jiraAsApp('GET', route`/rest/api/3/issue/${child}?fields=summary&properties=${PROPERTY_KEY}`);
+    const c = await jiraAsApp('GET', route`/rest/api/3/issue/${child}?fields=issuetype&properties=${PROPERTY_KEY}`);
     const cp = c.properties && c.properties[PROPERTY_KEY];
     if (!cp || LEVELS.indexOf(cp.level) <= myRank) return; // not below this issue
     await kvs.set(ackKey(projectKey, key, child), { h: 'changed-before-first-baseline', auto: true, at: new Date().toISOString() });

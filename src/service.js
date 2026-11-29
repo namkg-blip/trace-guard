@@ -126,7 +126,7 @@ export function reportToText(report) {
   ];
   if (report.truncated) lines.push('Note: only the first 1000 classified items were checked, so some links may be missing.');
   for (const c of report.coverage) {
-    lines.push(`Safety goal ${c.key} (ASIL ${c.asil}): ${c.clean} of ${c.requirements} requirements below it have no high findings; ${c.tsrsVerified} of ${c.tsrs} technical safety requirements below it have a test with a recorded pass${c.tsrsVerifiedWithFindings ? ` (${c.tsrsVerifiedWithFindings} of those still have high findings)` : ''}${c.tsrsCompletedNoResult ? `; ${c.tsrsCompletedNoResult} more have a test that is done but has no recorded result` : ''}.`);
+    lines.push(`Safety goal ${c.key} (ASIL ${c.asil}): ${c.clean} of ${c.requirements} requirements below it have no high findings; ${c.tsrsVerified} of ${c.tsrs} technical safety requirements below it have a test with a recorded pass${c.tsrsVerifiedWithFindings ? ` (${c.tsrsVerifiedWithFindings} of those still have high findings)` : ''}${c.tsrsNeedReverification ? `; ${c.tsrsNeedReverification} need re-verification because they changed after their test passed` : ''}${c.tsrsCompletedNoResult ? `; ${c.tsrsCompletedNoResult} more have a test that is done but has no recorded result` : ''}.`);
   }
   for (const f of report.findings) {
     const goal = f.goals && f.goals.length ? ` Under safety goal ${f.goals.join(', ')}.` : '';

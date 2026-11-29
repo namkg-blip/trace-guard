@@ -163,6 +163,18 @@ function pairMatches(pair, a, b) {
   return (pair[0] === a && pair[1] === b) || (pair[0] === b && pair[1] === a);
 }
 
+/** Can these ratings be split into pairs that each cover a listed pair? (small n, brute force) */
+function canPairUp(ratings, pairs) {
+  if (ratings.length === 0) return true;
+  const [first, ...rest] = ratings;
+  for (let i = 0; i < rest.length; i += 1) {
+    if (pairs.some((p) => pairCovers(p, first, rest[i]))) {
+      if (canPairUp(rest.filter((_, j) => j !== i), pairs)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * A decomposition is valid when it matches one of the listed pairs, or a scheme resulting in
  * higher ASILs (each part at least as high as its counterpart in a listed pair), as the public
@@ -274,7 +286,9 @@ export function analyze({ nodes, links, acks = {} }) {
       if (n.result === 'fail') {
         add('test-not-passed', 'high', n.key, [], 'Verification test result is recorded as failed.');
       } else if (n.result === 'pass') {
-        // passed: nothing to report
+        if (n.statusCategory !== 'done') {
+          add('test-open', 'low', n.key, [], 'A pass is recorded, but the test is still open in Jira; close it when the result is final.');
+        }
       } else if (n.statusCategory !== 'done') {
         add('test-open', 'low', n.key, [], 'Verification test is not completed yet (no result recorded).');
       } else if (n.resolution && NOT_PASSED.test(n.resolution)) {
@@ -292,20 +306,24 @@ export function analyze({ nodes, links, acks = {} }) {
     const decomposed = g.down
       .get(parent.key)
       .map((k) => g.byKey.get(k))
-      .filter((c) => c.asil && c.asil.decomposedFrom);
+      // A child with several parents takes part only in the split its bracket refers to.
+      .filter((c) => c.asil && c.asil.decomposedFrom && c.asil.decomposedFrom === originalAsil(parent));
     const newParts = decomposed.filter((c) => !inheritsDecomposed(c, parent));
     if (newParts.length === 0) continue; // only refinement below this parent
     // A child that repeats the parent's notation is part of the split only when it is needed to
     // complete a pair (B(D) -> B(D) + QM(D)); next to a full pair it is plain refinement.
     const refining = decomposed.filter((c) => inheritsDecomposed(c, parent));
-    const split = (newParts.length === 1 ? [...newParts, ...refining] : newParts)
+    const split = (newParts.length % 2 === 1 ? [...newParts, ...refining.slice(0, 1)] : newParts)
       // Stable order for messages: higher rating first, then issue key.
       .sort((x, y) => RANK[y.asil.rating] - RANK[x.asil.rating] || x.key.localeCompare(y.key, 'en', { numeric: true }));
     const original = originalAsil(parent);
     const keys = split.map((c) => c.key);
     if (split.length !== 2) {
+      // Several decompositions under one parent: accept when the parts can be grouped into valid pairs.
+      const pairs4 = DECOMPOSITION_PAIRS[parent.asil.rating] || [];
+      if (split.length % 2 === 0 && split.length <= 8 && canPairUp(split.map((c) => c.asil.rating), pairs4)) continue;
       add('decomposition-pair', 'high', parent.key, keys,
-        `Decomposition of ASIL ${formatAsil(parent.asil)} needs exactly two child requirements; found ${split.length} (${split.map((c) => `${c.key} ${formatAsil(c.asil)}`).join(', ')}). Trace Guard checks one decomposition per parent.`);
+        `Decomposition of ASIL ${formatAsil(parent.asil)} needs its parts in valid pairs; found ${split.length} part${split.length === 1 ? '' : 's'} (${split.map((c) => `${c.key} ${formatAsil(c.asil)}`).join(', ')}) that cannot all be paired.`);
       continue;
     }
     const written = split.map((c) => formatAsil(c.asil)).join(' + ');
@@ -352,6 +370,9 @@ export function coverage({ nodes, links }, findings) {
   // Verified means a recorded pass. A test that is done in Jira but has no result is "completed,
   // no result" and is counted separately, because a closed ticket is not evidence of a pass.
   const passed = (t) => t.result === 'pass';
+  const failed = (t) => t.result === 'fail' || (!t.result && t.resolution && NOT_PASSED.test(t.resolution));
+  // A test whose link to its parent is suspect was run against an older version of the requirement.
+  const stale = new Set(findings.filter((f) => f.rule === 'suspect').map((f) => f.key));
   const completedNoResult = (t) => !t.result && t.statusCategory === 'done' && !(t.resolution && NOT_PASSED.test(t.resolution));
   return nodes
     .filter((n) => n.level === 'safety-goal')
@@ -359,7 +380,12 @@ export function coverage({ nodes, links }, findings) {
       const below = descendants(goal.key, g);
       const reqs = below.filter((n) => ['fsr', 'tsr'].includes(n.level));
       const tsrs = below.filter((n) => n.level === 'tsr');
-      const verified = tsrs.filter((t) => ownTests(t.key, g).some(passed));
+      const verified = tsrs.filter((t) => {
+        const own = ownTests(t.key, g);
+        return own.some(passed) && !own.some(failed) && !own.some((x) => stale.has(x.key)) && !stale.has(t.key);
+      });
+      const needsReverification = tsrs.filter((t) => !verified.includes(t)
+        && ownTests(t.key, g).some((x) => passed(x) && stale.has(x.key)));
       return {
         key: goal.key,
         summary: goal.summary,
@@ -370,6 +396,7 @@ export function coverage({ nodes, links }, findings) {
         tsrs: tsrs.length,
         tsrsVerified: verified.length,
         tsrsVerifiedWithFindings: verified.filter((t) => problemKeys.has(t.key)).length,
+        tsrsNeedReverification: needsReverification.length,
         tsrsCompletedNoResult: tsrs.filter((t) => !verified.includes(t) && ownTests(t.key, g).some(completedNoResult)).length,
       };
     });

@@ -158,7 +158,7 @@ test('repeated decomposition must keep the original ASIL in brackets', () => {
   addTsr(m, 'TSR-3', 'B(D)', 'FSR-2');
   const f = analyze(m);
   assert.ok(rules(f, 'TSR-1').includes('decomposition-source'));
-  assert.ok(rules(f, 'FSR-1').includes('decomposition-pair'));
+  assert.ok(rules(f, 'TSR-2').includes('decomposition-source'));
 });
 
 // ---------- R6 suspect ----------
@@ -192,7 +192,7 @@ test('coverage counts traced requirements and passed tests separately', () => {
   m.nodes[2] = n('TSR-1', 'tsr', 'B');
   m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'new' });
   const c = coverage(m, analyze(m));
-  assert.deepEqual(c, [{ key: 'SG-1', summary: 'SG-1', asil: 'D', requirements: 2, clean: 1, goalClean: true, tsrs: 1, tsrsVerified: 0, tsrsVerifiedWithFindings: 0, tsrsCompletedNoResult: 0 }]);
+  assert.deepEqual(c, [{ key: 'SG-1', summary: 'SG-1', asil: 'D', requirements: 2, clean: 1, goalClean: true, tsrs: 1, tsrsVerified: 0, tsrsVerifiedWithFindings: 0, tsrsNeedReverification: 0, tsrsCompletedNoResult: 0 }]);
 });
 
 test('a TSR with no test counts as not verified even when every existing test passed', () => {
@@ -288,8 +288,10 @@ test('an item linked only to another project is not called an orphan', () => {
 
 test('a recorded test result wins over the Jira status', () => {
   const m = clean();
-  m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'new', result: 'pass' });
+  m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'done', result: 'pass' });
   assert.deepEqual(analyze(m), []);
+  m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'new', result: 'pass' });
+  assert.deepEqual(rules(analyze(m), 'TST-1'), ['test-open']);
   m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'done', result: 'fail' });
   assert.deepEqual(rules(analyze(m), 'TST-1'), ['test-not-passed']);
   assert.equal(coverage(m, analyze(m))[0].tsrsVerified, 0);
@@ -376,4 +378,56 @@ test('a parent edited before the first baseline is reported with its own wording
   const f = analyze({ ...m, acks: { 'FSR-1->TSR-1': { h: 'changed-before-first-baseline', auto: true } } });
   assert.deepEqual(rules(f, 'TSR-1'), ['suspect']);
   assert.match(f[0].message, /edited after this link was made/);
+});
+
+// ---------- R4 additions ----------
+test('a failed own test keeps the requirement unverified even if another test passed', () => {
+  const m = clean();
+  m.nodes[4] = n('TST-1', 'test', null, { result: 'pass' });
+  m.nodes.push(n('TST-2', 'test', null, { result: 'fail' }));
+  m.links.push({ from: 'TSR-1', to: 'TST-2' });
+  assert.equal(coverage(m, analyze(m))[0].tsrsVerified, 0);
+});
+
+test('a requirement changed after its test passed needs re-verification', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'D', { versionHash: 'v2' });
+  m.nodes[4] = n('TST-1', 'test', null, { result: 'pass' });
+  const f = analyze({ ...m, acks: { 'TSR-1->TST-1': { h: 'v1', by: 'acc-1' } } });
+  const c = coverage(m, f)[0];
+  assert.equal(c.tsrsVerified, 0);
+  assert.equal(c.tsrsNeedReverification, 1);
+});
+
+test('two valid decompositions under one parent are accepted', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B(D)');
+  addTsr(m, 'TSR-2', 'B(D)', 'FSR-1');
+  addTsr(m, 'TSR-3', 'C(D)', 'FSR-1');
+  addTsr(m, 'TSR-4', 'A(D)', 'FSR-1');
+  assert.deepEqual(analyze(m), []);
+  addTsr(m, 'TSR-5', 'A(D)', 'FSR-1');
+  assert.deepEqual(rules(analyze(m), 'FSR-1'), ['decomposition-pair']);
+});
+
+test('a decomposed child with a second, unrelated parent does not raise a pair error there', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B(D)');
+  addTsr(m, 'TSR-2', 'B(D)', 'FSR-1');
+  m.nodes.push(n('FSR-B', 'fsr', 'B'));
+  m.links.push({ from: 'SG-1', to: 'FSR-B' }, { from: 'FSR-B', to: 'TSR-1' });
+  const f = analyze(m);
+  assert.ok(!rules(f, 'FSR-B').includes('decomposition-pair'));
+});
+
+test('B(D) -> B(D) + QM(D) next to another refining B(D) child is accepted', () => {
+  const m = {
+    nodes: [n('SG-1', 'safety-goal', 'D'), n('FSR-1', 'fsr', 'B(D)'), n('FSR-2', 'fsr', 'B(D)')],
+    links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'SG-1', to: 'FSR-2' }],
+  };
+  addTsr(m, 'TSR-1', 'B(D)', 'FSR-1');
+  addTsr(m, 'TSR-2', 'QM(D)', 'FSR-1');
+  addTsr(m, 'TSR-R', 'B(D)', 'FSR-1');
+  addTsr(m, 'TSR-3', 'B(D)', 'FSR-2');
+  assert.deepEqual(analyze(m), []);
 });

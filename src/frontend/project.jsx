@@ -158,6 +158,7 @@ const App = () => {
             <Text>
               Verified: {c.tsrsVerified} of {c.tsrs} technical safety requirements below this goal have a test with a recorded pass
               {c.tsrsVerifiedWithFindings ? ` (${c.tsrsVerifiedWithFindings} of them still have high findings)` : ''}
+              {c.tsrsNeedReverification ? `; ${c.tsrsNeedReverification} need re-verification because they changed after their test passed` : ''}
               {c.tsrsCompletedNoResult ? `; ${c.tsrsCompletedNoResult} more have a test that is done in Jira but has no recorded result` : ''}.
             </Text>
             <ProgressBar value={c.tsrs ? c.tsrsVerified / c.tsrs : 0} appearance={c.tsrs > 0 && c.tsrsVerified === c.tsrs && !c.tsrsVerifiedWithFindings ? 'success' : 'default'} />

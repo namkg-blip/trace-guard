@@ -5,9 +5,9 @@ Last updated: 2026-11-30
 Trace Guard is a Forge app that runs entirely on Atlassian's Forge platform. It has no servers of its own and sends no data outside Atlassian.
 
 ## What the app processes
-- Jira issues in the project you are viewing: summary, description, status, resolution, issue type, project, issue links and the `traceguard` issue property. Issue text can contain whatever your team writes in it; the app reads it only to check the trace and to compute a short hash.
+- Jira issues in the project you are viewing: summary, description, status, resolution, issue type, project, issue links and the `traceguard` issue property. Issue text can contain whatever your team writes in it; the app reads it to check the trace, to compute a short hash of the summary, description and ASIL, and to show issue summaries in the app and in Rovo answers.
 - Your own Jira permissions on the issue or project (to decide whether you may edit a classification, record a review or change settings), the project's issue types and the site's link types.
-- When an issue is updated, an Atlassian event tells the app which issue changed; the app then reads that issue's links and the `traceguard` property and summary field of linked issues.
+- When an issue is updated, an Atlassian event tells the app which issue changed; the app then reads that issue's links and the `traceguard` property of linked issues.
 - UI and Rovo reads run as the current user, so Jira permissions apply as usual. The update event runs without a user and reads as the app.
 
 ## What the app writes in Jira
@@ -17,7 +17,7 @@ Trace Guard is a Forge app that runs entirely on Atlassian's Forge platform. It 
 ## What the app stores
 - The `traceguard` issue property (trace level, ASIL and test result) on issues you classify. It is stored in your Jira site.
 - In Forge storage:
-  - one review baseline per trace link: the two issue keys, a short hash of the parent issue's text, the time, and for a review that a person recorded, that person's Atlassian account ID (the issue-updated trigger also writes baselines);
+  - one review baseline per trace link: the two issue keys, a short hash of the parent issue's summary, description and ASIL, the time, and for a review that a person recorded, that person's Atlassian account ID (the issue-updated trigger also writes baselines);
   - the classification history of each issue: the Atlassian account ID of the person who changed it, the time, and the level, ASIL and result before and after;
   - project settings (which link types count as trace links) and a marker that the demo data was created.
 - Account IDs are kept so a review or a classification change can be traced to who made it. No user names, email addresses or issue text are stored by the app.
