@@ -300,7 +300,11 @@ export async function acknowledge(projectKey, from, to, accountId) {
     throw new Error(`${from} is not traced directly above ${to}.`);
   }
   const parent = near.byKey.get(from);
-  await kvs.set(ackKey(projectKey, from, to), { h: parent.versionHash, by: accountId || 'unknown', at: new Date().toISOString() });
+  const at = new Date().toISOString();
+  const record = { h: parent.versionHash, by: accountId || 'unknown', at };
+  await kvs.set(ackKey(projectKey, from, to), record);
+  // Every review is also kept on its own key, so earlier reviews stay auditable.
+  await kvs.set(`rev:${projectKey}:${from}:${to}:${at.replace(/[^0-9]/g, '')}`, record);
 }
 
 // ---------- classification ----------
@@ -340,6 +344,7 @@ export async function setClassification(issueKey, level, asil, result, accountId
     asil: parsed.rating ? (parsed.decomposedFrom ? `${parsed.rating}(${parsed.decomposedFrom})` : parsed.rating) : '',
     result: level === 'test' && TEST_RESULTS.includes(result) ? result : '',
   };
+  if (!(await canEditIssue(issueKey))) throw new Error(`You need permission to edit ${issueKey} to change its classification.`);
   const before = await getIssueBasics(issueKey);
   if (before.level && before.asil !== value.asil) {
     // Make sure every link directly below this issue has a baseline of its current version first,
@@ -352,11 +357,12 @@ export async function setClassification(issueKey, level, asil, result, accountId
       if (!(await kvs.get(key))) await kvs.set(key, { h: me.versionHash, auto: true, at: now });
     });
   }
-  if (before.level && before.level !== level) {
-    // A new level changes which way the links point; old baselines no longer apply.
-    await dropBaselines(before.projectKey, issueKey);
-  }
   await jira('PUT', route`/rest/api/3/issue/${issueKey}/properties/${PROPERTY_KEY}`, value);
+  if (before.level && before.level !== level) {
+    // A new level changes which way the links point. Old baselines are not deleted silently:
+    // they are marked so every link around this issue shows as needing review.
+    await markBaselinesChanged(before.projectKey, issueKey);
+  }
   await appendHistory(issueKey, {
     by: accountId || 'unknown',
     at: new Date().toISOString(),
@@ -367,19 +373,23 @@ export async function setClassification(issueKey, level, asil, result, accountId
 
 /** Take an issue out of the trace (deletes its property; history keeps the removal). */
 export async function removeClassification(issueKey, accountId) {
+  if (!(await canEditIssue(issueKey))) throw new Error(`You need permission to edit ${issueKey} to remove it from the trace.`);
   const before = await getIssueBasics(issueKey);
   await jira('DELETE', route`/rest/api/3/issue/${issueKey}/properties/${PROPERTY_KEY}`);
   await appendHistory(issueKey, { by: accountId || 'unknown', at: new Date().toISOString(), from: before.level ? { level: before.level, asil: before.asil, result: before.result } : null, to: null });
-  // Review baselines of links to or from this issue no longer apply.
-  await dropBaselines(before.projectKey, issueKey);
+  // Links to or from this issue disappear from the trace with it. Their baselines are kept but marked,
+  // so if the issue is classified again every link around it starts as "needs review".
+  await markBaselinesChanged(before.projectKey, issueKey);
 }
 
-async function dropBaselines(projectKey, issueKey) {
+async function markBaselinesChanged(projectKey, issueKey) {
   const acks = await loadAcks(projectKey);
-  const stale = Object.keys(acks).filter((id) => id.split('->').includes(issueKey));
-  await inBatches(stale, 10, (id) => {
+  const ids = Object.keys(acks).filter((id) => id.split('->').includes(issueKey));
+  const now = new Date().toISOString();
+  await inBatches(ids, 10, (id) => {
     const [from, to] = id.split('->');
-    return kvs.delete(ackKey(projectKey, from, to));
+    const old = typeof acks[id] === 'object' ? acks[id] : { h: acks[id] };
+    return kvs.set(ackKey(projectKey, from, to), { h: 'classification-changed', auto: true, at: now, previous: old });
   });
 }
 
@@ -472,8 +482,9 @@ export async function seedDemo(projectKey, spec) {
   const marker = DEMO_MARKER(projectKey);
   // The JQL index can lag after a seed, so a stored marker also blocks a second click.
   const existing = await searchClassified(projectKey);
-  if (existing.issues.length > 0 || (await kvs.get(marker))) {
-    throw new Error('This project already has Trace Guard items. Demo data is only added to an empty project.');
+  const any = await jira('POST', route`/rest/api/3/search/jql`, { jql: `project = "${projectKey}"`, fields: ['summary'], maxResults: 1 });
+  if (existing.issues.length > 0 || (any.issues || []).length > 0 || (await kvs.get(marker))) {
+    throw new Error('Demo data is only added to a project with no issues. Create a new, empty project to try it.');
   }
   await kvs.set(marker, { at: new Date().toISOString(), state: 'running' });
   try {

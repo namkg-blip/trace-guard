@@ -128,10 +128,12 @@ export function reportToText(report) {
   for (const c of report.coverage) {
     lines.push(`Safety goal ${c.key} (ASIL ${c.asil}): ${c.clean} of ${c.requirements} requirements below it have no high findings; ${c.tsrsVerified} of ${c.tsrs} technical safety requirements below it have a test with a recorded pass${c.tsrsVerifiedWithFindings ? ` (${c.tsrsVerifiedWithFindings} of those still have high findings)` : ''}${c.tsrsNeedReverification ? `; ${c.tsrsNeedReverification} need re-verification because they changed after their test passed` : ''}${c.tsrsCompletedNoResult ? `; ${c.tsrsCompletedNoResult} more have a test that is done but has no recorded result` : ''}.`);
   }
-  for (const f of report.findings) {
+  const LIMIT = 40;
+  for (const f of report.findings.slice(0, LIMIT)) {
     const goal = f.goals && f.goals.length ? ` Under safety goal ${f.goals.join(', ')}.` : '';
     lines.push(`${f.rank}. [${f.severity}] ${f.key} (${f.level}): ${f.message}${f.related && f.related.length ? ` Related: ${f.related.join(', ')}.` : ''}${goal}`);
   }
+  if (report.findings.length > LIMIT) lines.push(`${report.findings.length - LIMIT} more findings are listed on the project's Trace Guard page.`);
   return lines.join('\n');
 }
 

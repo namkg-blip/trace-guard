@@ -2,7 +2,7 @@
  * Fictional demo safety case for made-up vehicle features: a power seat, its backrest lock and a brake light.
  * Nothing here comes from a real vehicle, supplier or company. The ratings are invented for the demo.
  *
- * Deliberate gaps (five of the fifteen rules show up right away; the suspect rule appears after you edit a parent):
+ * Deliberate gaps (five of the sixteen rules show up right away; the suspect rule appears after you edit a parent):
  *  - TSR-PS-3 has ASIL A under an ASIL C requirement with no decomposition, and no test
  *  - TSR-BR-1 / TSR-BR-2 split ASIL D into B(D) + A(D), which is not a valid pair
  *  - TST-BL-2 is a test with no parent
@@ -10,8 +10,9 @@
  */
 export const DEMO_SPEC = {
   items: [
-    // Power seat: a clean chain with a C -> B(C) + A(C) decomposition onto two independent paths
-    // (the seat ECU and a separate speed monitor in the body controller)
+    // Power seat: a chain whose C -> B(C) + A(C) decomposition is consistent in notation and pairing
+    // (seat ECU and a speed monitor in the body controller). Independence, for example of the speed
+    // signal both paths use, is not assessed by Trace Guard.
     { ref: 'SG-PS', level: 'safety-goal', asil: 'C', summary: 'Power seat: avoid unintended seat movement while driving',
       description: 'Fictional demo item. The seat must not move unless the driver commands it.' },
     { ref: 'FSR-PS-1', level: 'fsr', asil: 'C', summary: 'Inhibit seat motor above a vehicle speed threshold',

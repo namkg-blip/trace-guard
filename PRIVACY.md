@@ -11,13 +11,13 @@ Trace Guard is a Forge app that runs entirely on Atlassian's Forge platform. It 
 - UI and Rovo reads run as the current user, so Jira permissions apply as usual. The update event runs without a user and reads as the app.
 
 ## What the app writes in Jira
-- The `traceguard` issue property when you classify an issue.
+- The `traceguard` issue property when you classify an issue, and it deletes the property when you choose "Remove from trace".
 - "Add demo safety case" creates 25 fictional issues, 21 issue links and some status transitions in the current project, as you.
 
 ## What the app stores
 - The `traceguard` issue property (trace level, ASIL and test result) on issues you classify. It is stored in your Jira site.
 - In Forge storage:
-  - one review baseline per trace link: the two issue keys, a short hash of the parent issue's summary, description and ASIL, the time, and for a review that a person recorded, that person's Atlassian account ID (the issue-updated trigger also writes baselines);
+  - one review baseline per trace link, plus one record per review that a person made: the two issue keys, a short hash of the parent issue's summary, description and ASIL, the time, and for a review that a person recorded, that person's Atlassian account ID (the issue-updated trigger also writes baselines);
   - the classification history of each issue: the Atlassian account ID of the person who changed it, the time, and the level, ASIL and result before and after;
   - project settings (which link types count as trace links) and a marker that the demo data was created.
 - Account IDs are kept so a review or a classification change can be traced to who made it. No user names, email addresses or issue text are stored by the app.

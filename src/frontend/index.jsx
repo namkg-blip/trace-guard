@@ -43,6 +43,7 @@ const RULE_TITLE = {
   suspect: 'Suspect link: parent changed',
   'test-open': 'Test not completed',
   'test-not-passed': 'Test not passed',
+  'test-not-specific': 'Test not specific to this requirement',
 };
 
 const IssueLink = ({ k }) => <Link href={`/browse/${k}`}>{k}</Link>;

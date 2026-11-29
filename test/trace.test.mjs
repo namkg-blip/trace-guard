@@ -326,8 +326,9 @@ test('a test reached only through a shared design element does not verify anothe
       { from: 'TSR-1', to: 'DES-X' }, { from: 'TSR-2', to: 'DES-X' }, { from: 'DES-X', to: 'TST-X' }],
   };
   const f = analyze(m);
-  assert.ok(rules(f, 'TSR-1').includes('missing-downstream'));
-  assert.ok(rules(f, 'TSR-2').includes('missing-downstream'));
+  assert.deepEqual(rules(f, 'TSR-1'), ['test-not-specific']);
+  assert.deepEqual(rules(f, 'TSR-2'), ['test-not-specific']);
+  assert.equal(f.find((x) => x.key === 'TSR-1').severity, 'medium');
   assert.equal(coverage(m, f)[0].tsrsVerified, 0);
 });
 
@@ -430,4 +431,33 @@ test('B(D) -> B(D) + QM(D) next to another refining B(D) child is accepted', () 
   addTsr(m, 'TSR-R', 'B(D)', 'FSR-1');
   addTsr(m, 'TSR-3', 'B(D)', 'FSR-2');
   assert.deepEqual(analyze(m), []);
+});
+
+test('a TSR changed after a test below its design element passed needs re-verification', () => {
+  const m = clean();
+  m.links = m.links.filter((l) => l.to !== 'TST-1');
+  m.links.push({ from: 'DES-1', to: 'TST-1' });
+  m.nodes[2] = n('TSR-1', 'tsr', 'D', { versionHash: 'v2' });
+  m.nodes[4] = n('TST-1', 'test', null, { result: 'pass' });
+  const f = analyze({ ...m, acks: { 'TSR-1->DES-1': { h: 'v1', by: 'acc-1' } } });
+  const c = coverage(m, f)[0];
+  assert.equal(c.tsrsVerified, 0);
+  assert.equal(c.tsrsNeedReverification, 1);
+});
+
+test('four decomposed parts on one element are flagged pair by pair', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B(D)');
+  addTsr(m, 'TSR-2', 'B(D)', 'FSR-1');
+  addTsr(m, 'TSR-3', 'B(D)', 'FSR-1');
+  addTsr(m, 'TSR-4', 'B(D)', 'FSR-1');
+  for (const k of ['TSR-2', 'TSR-3', 'TSR-4']) m.links.push({ from: k, to: 'DES-1' });
+  assert.ok(rules(analyze(m), 'FSR-1').includes('decomposition-shared'));
+});
+
+test('a reclassified issue makes its links need review again', () => {
+  const m = clean();
+  const f = analyze({ ...m, acks: { 'FSR-1->TSR-1': { h: 'classification-changed', auto: true } } });
+  assert.deepEqual(rules(f, 'TSR-1'), ['suspect']);
+  assert.match(f[0].message, /classification/);
 });

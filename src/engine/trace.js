@@ -144,6 +144,17 @@ export function ownTests(tsrKey, g) {
   return [...new Map(out.map((t) => [t.key, t])).values()];
 }
 
+/** Tests below this TSR's design elements that other TSRs share (not counted as its own). */
+function sharedDesignTests(tsrKey, g) {
+  const out = [];
+  for (const k of g.down.get(tsrKey)) {
+    if (g.byKey.get(k).level !== 'design') continue;
+    const tsrParents = g.up.get(k).filter((u) => g.byKey.get(u).level === 'tsr');
+    if (tsrParents.length > 1) for (const t of g.down.get(k)) if (g.byKey.get(t).level === 'test') out.push(g.byKey.get(t));
+  }
+  return out;
+}
+
 /** Every node below a key, at any depth. */
 export function descendants(key, g) {
   const out = [];
@@ -163,16 +174,17 @@ function pairMatches(pair, a, b) {
   return (pair[0] === a && pair[1] === b) || (pair[0] === b && pair[1] === a);
 }
 
-/** Can these ratings be split into pairs that each cover a listed pair? (small n, brute force) */
-function canPairUp(ratings, pairs) {
-  if (ratings.length === 0) return true;
-  const [first, ...rest] = ratings;
+/** Group nodes into pairs that each cover a listed pair; null if impossible (small n, brute force). */
+function pairUp(nodesToPair, pairs) {
+  if (nodesToPair.length === 0) return [];
+  const [first, ...rest] = nodesToPair;
   for (let i = 0; i < rest.length; i += 1) {
-    if (pairs.some((p) => pairCovers(p, first, rest[i]))) {
-      if (canPairUp(rest.filter((_, j) => j !== i), pairs)) return true;
+    if (pairs.some((p) => pairCovers(p, first.asil.rating, rest[i].asil.rating))) {
+      const tail = pairUp(rest.filter((_, j) => j !== i), pairs);
+      if (tail) return [[first, rest[i]], ...tail];
     }
   }
-  return false;
+  return null;
 }
 
 /**
@@ -199,6 +211,11 @@ export function analyze({ nodes, links, acks = {} }) {
     // a verification test may also sit further down (TSR -> design -> test).
     for (const group of REQUIRED_DOWNSTREAM[n.level] || []) {
       const pool = group.includes('test') ? ownTests(n.key, g) : downs;
+      if (group.includes('test') && !pool.length && sharedDesignTests(n.key, g).length) {
+        add('test-not-specific', 'medium', n.key, sharedDesignTests(n.key, g).map((t) => t.key),
+          `Tests exist only below a design element shared with other technical safety requirements; link a test directly to ${n.key} so it is verified on its own.`);
+        continue;
+      }
       if (!pool.some((d) => group.includes(d.level))) {
         add('missing-downstream', 'high', n.key, [],
           `${LEVEL_LABELS[n.level]} has no linked ${group.map((x) => LEVEL_LABELS[x].toLowerCase()).join(' or ')}.`);
@@ -272,8 +289,11 @@ export function analyze({ nodes, links, acks = {} }) {
       if (ackHash && p.versionHash && ackHash !== p.versionHash) {
         const byPerson = ack && typeof ack === 'object' && !ack.auto;
         const beforeFirst = ackHash === 'changed-before-first-baseline';
+        const reclassified = ackHash === 'classification-changed';
         add('suspect', 'high', n.key, [p.key], byPerson
           ? `${p.key} changed after this item was last reviewed against it.`
+          : reclassified
+            ? `The classification of ${p.key} or ${n.key} changed; review this link again.`
           : beforeFirst
             ? `${p.key} was edited after this link was made, and nobody has reviewed this item against it yet.`
             : `${p.key} changed after Trace Guard first recorded this link, and nobody has reviewed it since.`);
@@ -294,6 +314,16 @@ export function analyze({ nodes, links, acks = {} }) {
       } else if (n.resolution && NOT_PASSED.test(n.resolution)) {
         add('test-not-passed', 'high', n.key, [], `Verification test was closed as "${n.resolution}", not as passed.`);
       }
+    }
+  }
+
+  /** Two decomposed parts allocated to the same design element or requirement (tests may be shared). */
+  function checkShared(parent, two, original) {
+    const below = two.map((c) => new Set(descendants(c.key, g).filter((d) => d.level !== 'test').map((d) => d.key)));
+    const shared = [...below[0]].filter((k) => below[1].has(k)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    if (shared.length) {
+      add('decomposition-shared', 'high', parent.key, [...two.map((c) => c.key), ...shared],
+        `${two.map((c) => formatAsil(c.asil)).join(' + ')} (${two.map((c) => c.key).join(', ')}): both parts are allocated to ${shared.join(', ')}. A decomposition needs the parts on sufficiently independent elements; give each part its own element or record the decomposition differently.`);
     }
   }
 
@@ -321,7 +351,11 @@ export function analyze({ nodes, links, acks = {} }) {
     if (split.length !== 2) {
       // Several decompositions under one parent: accept when the parts can be grouped into valid pairs.
       const pairs4 = DECOMPOSITION_PAIRS[parent.asil.rating] || [];
-      if (split.length % 2 === 0 && split.length <= 8 && canPairUp(split.map((c) => c.asil.rating), pairs4)) continue;
+      const grouping = split.length % 2 === 0 && split.length <= 8 ? pairUp(split, pairs4) : null;
+      if (grouping) {
+        for (const [x, y] of grouping) checkShared(parent, [x, y], original);
+        continue;
+      }
       add('decomposition-pair', 'high', parent.key, keys,
         `Decomposition of ASIL ${formatAsil(parent.asil)} needs its parts in valid pairs; found ${split.length} part${split.length === 1 ? '' : 's'} (${split.map((c) => `${c.key} ${formatAsil(c.asil)}`).join(', ')}) that cannot all be paired.`);
       continue;
@@ -336,15 +370,7 @@ export function analyze({ nodes, links, acks = {} }) {
       add('decomposition-pair', 'high', parent.key, keys,
         `${written} is not a valid decomposition of ASIL ${formatAsil(parent.asil)}.`);
     } else {
-      // A valid pair should be realised by different elements. A design element or requirement
-      // shared by both parts means the decomposition does not rest on separate elements (high).
-      // A shared verification test is normal (one integration test may cover both) and is ignored.
-      const below = split.map((c) => new Set(descendants(c.key, g).filter((d) => d.level !== 'test').map((d) => d.key)));
-      const shared = [...below[0]].filter((k) => below[1].has(k)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
-      if (shared.length) {
-        add('decomposition-shared', 'high', parent.key, [...keys, ...shared],
-          `${written}: both parts are allocated to ${shared.join(', ')}. A decomposition needs the parts on sufficiently independent elements; give each part its own element or record the decomposition differently.`);
-      }
+      checkShared(parent, split, original);
     }
   }
 
@@ -355,9 +381,9 @@ export function analyze({ nodes, links, acks = {} }) {
  * Coverage per safety goal, two measures:
  *  - traced: requirements below the goal with no high finding. A decomposition error
  *    counts against the parent and both children.
- *  - verified: technical safety requirements below the goal that have at least one
- *    completed test (directly or below their design element) not closed as failed.
- *    A requirement with no test at all counts as not verified.
+ *  - verified: technical safety requirements below the goal whose own tests (linked directly,
+ *    or below a design element no other TSR shares) all have a recorded pass, with no suspect
+ *    link on the way. A requirement with no test at all counts as not verified.
  */
 export function coverage({ nodes, links }, findings) {
   const g = indexGraph(nodes, links);
@@ -371,8 +397,16 @@ export function coverage({ nodes, links }, findings) {
   // no result" and is counted separately, because a closed ticket is not evidence of a pass.
   const passed = (t) => t.result === 'pass';
   const failed = (t) => t.result === 'fail' || (!t.result && t.resolution && NOT_PASSED.test(t.resolution));
-  // A test whose link to its parent is suspect was run against an older version of the requirement.
-  const stale = new Set(findings.filter((f) => f.rule === 'suspect').map((f) => f.key));
+  // A test is stale when any link on its path from the TSR (TSR -> test, or TSR -> design -> test),
+  // or the TSR's own link to its parent, is suspect: it was run against an older version.
+  const suspectLinks = new Set(findings.filter((f) => f.rule === 'suspect').flatMap((f) => (f.related || []).map((p) => `${p}->${f.key}`)));
+  const suspectKeys = new Set(findings.filter((f) => f.rule === 'suspect').map((f) => f.key));
+  const isStale = (tsr, test) => {
+    if (suspectLinks.has(`${tsr.key}->${test.key}`)) return true;
+    return g.up.get(test.key).some((d) => g.byKey.get(d).level === 'design'
+      && suspectLinks.has(`${tsr.key}->${d}`) && g.down.get(tsr.key).includes(d))
+      || g.up.get(test.key).some((d) => g.byKey.get(d).level === 'design' && suspectLinks.has(`${d}->${test.key}`));
+  };
   const completedNoResult = (t) => !t.result && t.statusCategory === 'done' && !(t.resolution && NOT_PASSED.test(t.resolution));
   return nodes
     .filter((n) => n.level === 'safety-goal')
@@ -382,10 +416,11 @@ export function coverage({ nodes, links }, findings) {
       const tsrs = below.filter((n) => n.level === 'tsr');
       const verified = tsrs.filter((t) => {
         const own = ownTests(t.key, g);
-        return own.some(passed) && !own.some(failed) && !own.some((x) => stale.has(x.key)) && !stale.has(t.key);
+        // Every own test must have a recorded pass, none may be stale, and the TSR itself must be current.
+        return own.length > 0 && own.every(passed) && !own.some((x) => isStale(t, x)) && !suspectKeys.has(t.key);
       });
       const needsReverification = tsrs.filter((t) => !verified.includes(t)
-        && ownTests(t.key, g).some((x) => passed(x) && stale.has(x.key)));
+        && (ownTests(t.key, g).some((x) => passed(x) && isStale(t, x)) || (suspectKeys.has(t.key) && ownTests(t.key, g).some(passed))));
       return {
         key: goal.key,
         summary: goal.summary,

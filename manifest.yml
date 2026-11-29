@@ -26,6 +26,9 @@ modules:
         - path: asil
           type: string
           searchAlias: traceAsil
+        - path: result
+          type: string
+          searchAlias: traceResult
   rovo:agent:
     - key: trace-guard-agent
       name: Trace Guard

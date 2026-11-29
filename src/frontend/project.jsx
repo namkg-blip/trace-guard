@@ -189,7 +189,7 @@ const App = () => {
           ],
         }))}
         rowsPerPage={20}
-        emptyView={<Text>No findings. Every requirement is traced and consistent.</Text>}
+        emptyView={<Text>No findings from the Trace Guard rules. Check the verified measure above for test evidence.</Text>}
       />
       <Text>Findings are numbered in the order to fix them: severity, then the highest ASIL of the safety goal above, then issue key.</Text>
       <LinkSettings />
