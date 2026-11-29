@@ -5,7 +5,7 @@
 import React, { useEffect, useState } from 'react';
 import ForgeReconciler, {
   Box, Button, Heading, Inline, Lozenge, SectionMessage, Select, Spinner, Stack, Text,
-  DynamicTable, Link, Strong, HelperMessage, Label,
+  DynamicTable, Link, Strong, HelperMessage, Label, User,
 } from '@forge/react';
 import { invoke } from '@forge/bridge';
 
@@ -18,12 +18,19 @@ const LEVEL_OPTIONS = [
 ];
 const RATING_OPTIONS = ['QM', 'A', 'B', 'C', 'D'].map((r) => ({ label: r === 'QM' ? 'QM' : `ASIL ${r}`, value: r }));
 const SOURCE_OPTIONS = [{ label: 'Not decomposed', value: '' }, ...['A', 'B', 'C', 'D'].map((r) => ({ label: `Decomposed from ASIL ${r}`, value: r }))];
+const RESULT_OPTIONS = [
+  { label: 'No result recorded (use the Jira status)', value: '' },
+  { label: 'Passed', value: 'pass' },
+  { label: 'Failed', value: 'fail' },
+];
 const REQUIREMENT_LEVELS = ['safety-goal', 'fsr', 'tsr'];
+const LEVEL_NAME = Object.fromEntries(LEVEL_OPTIONS.map((o) => [o.value, o.label]));
 
 const SEVERITY_APPEARANCE = { high: 'error', medium: 'warning', low: 'information' };
 const RULE_TITLE = {
   'missing-downstream': 'Missing downstream trace',
   orphan: 'Not traced upstream',
+  'upstream-outside': 'Traced only outside this project',
   'level-skip': 'Trace skips a level',
   'asil-missing': 'ASIL not set',
   'asil-invalid': 'ASIL not readable',
@@ -31,12 +38,17 @@ const RULE_TITLE = {
   'asil-lower-than-parent': 'ASIL lower than parent',
   'decomposition-source': 'Decomposition source mismatch',
   'decomposition-pair': 'Invalid ASIL decomposition',
+  'decomposition-notation-lost': 'Decomposition notation dropped',
+  'decomposition-shared': 'Decomposed parts share an element',
   suspect: 'Suspect link: parent changed',
   'test-open': 'Test not completed',
-  'test-not-passed': 'Test closed without passing',
+  'test-not-passed': 'Test not passed',
 };
 
 const IssueLink = ({ k }) => <Link href={`/browse/${k}`}>{k}</Link>;
+const KeyList = ({ keys }) => (
+  <Inline space="space.050">{keys.map((k) => <IssueLink key={k} k={k} />)}</Inline>
+);
 
 /** "B(D)" -> { rating: 'B', from: 'D' } for the two selects. */
 function splitAsil(text) {
@@ -44,13 +56,16 @@ function splitAsil(text) {
   return m ? { rating: m[1], from: m[2] || '' } : { rating: '', from: '' };
 }
 
-const ClassificationForm = ({ initialLevel, initialAsil, onSave, onCancel, saving, error }) => {
-  const start = splitAsil(initialAsil);
-  const [level, setLevel] = useState(LEVEL_OPTIONS.find((o) => o.value === initialLevel) || null);
+const ClassificationForm = ({ initial, onSave, onRemove, onCancel, saving, error }) => {
+  const start = splitAsil(initial.asilRaw);
+  const [level, setLevel] = useState(LEVEL_OPTIONS.find((o) => o.value === initial.level) || null);
   const [rating, setRating] = useState(RATING_OPTIONS.find((o) => o.value === start.rating) || null);
   const [source, setSource] = useState(SOURCE_OPTIONS.find((o) => o.value === start.from) || SOURCE_OPTIONS[0]);
+  const [result, setResult] = useState(RESULT_OPTIONS.find((o) => o.value === (initial.result || '')) || RESULT_OPTIONS[0]);
   const needsAsil = level && REQUIREMENT_LEVELS.includes(level.value);
-  const asilText = rating ? `${rating.value}${source && source.value ? `(${source.value})` : ''}` : '';
+  const canDecompose = level && ['fsr', 'tsr'].includes(level.value);
+  // A safety goal is never decomposed, so the bracket is only added for FSR and TSR.
+  const asilText = rating ? `${rating.value}${canDecompose && source && source.value ? `(${source.value})` : ''}` : '';
   return (
     <Stack space="space.150">
       <Box>
@@ -63,7 +78,7 @@ const ClassificationForm = ({ initialLevel, initialAsil, onSave, onCancel, savin
             <Label labelFor="tg-rating">ASIL</Label>
             <Select id="tg-rating" options={RATING_OPTIONS} value={rating} onChange={setRating} placeholder="Rating" />
           </Box>
-          {level.value !== 'safety-goal' && (
+          {canDecompose && (
             <Box>
               <Label labelFor="tg-source">Decomposition</Label>
               <Select id="tg-source" options={SOURCE_OPTIONS} value={source} onChange={setSource} />
@@ -71,27 +86,41 @@ const ClassificationForm = ({ initialLevel, initialAsil, onSave, onCancel, savin
           )}
         </Inline>
       )}
-      {needsAsil && (
+      {needsAsil && canDecompose && (
         <HelperMessage>
           For a decomposed requirement choose its rating and the original ASIL, for example ASIL B decomposed from ASIL D, written B(D).
           Trace Guard checks the notation and the pairing; the independence argument stays with your safety analysis.
         </HelperMessage>
       )}
+      {level && level.value === 'test' && (
+        <Box>
+          <Label labelFor="tg-result">Test result</Label>
+          <Select id="tg-result" options={RESULT_OPTIONS} value={result} onChange={setResult} />
+        </Box>
+      )}
       {error && <SectionMessage appearance="error"><Text>{error}</Text></SectionMessage>}
       <Inline space="space.100">
-        <Button appearance="primary" isDisabled={!level || saving} onClick={() => onSave(level.value, needsAsil ? asilText : '')}>
+        <Button appearance="primary" isDisabled={!level || saving} onClick={() => onSave(level.value, needsAsil ? asilText : '', result.value)}>
           {saving ? 'Saving...' : 'Save'}
         </Button>
         {onCancel && <Button appearance="subtle" onClick={onCancel}>Cancel</Button>}
+        {onRemove && <Button appearance="subtle" onClick={onRemove} isDisabled={saving}>Remove from trace</Button>}
       </Inline>
     </Stack>
   );
 };
 
-const reviewText = (review) => {
-  if (!review) return '';
-  if (review.kind === 'reviewed') return `reviewed ${review.at ? review.at.slice(0, 10) : ''}`;
-  return 'baseline: first seen';
+const ReviewCell = ({ review }) => {
+  if (!review) return <Text>none</Text>;
+  if (review.kind === 'reviewed') {
+    return (
+      <Inline space="space.050" alignBlock="center">
+        <Text>reviewed {review.at ? review.at.slice(0, 10) : ''} by</Text>
+        <User accountId={review.by} />
+      </Inline>
+    );
+  }
+  return <Text>first seen, not reviewed</Text>;
 };
 
 const ChainTable = ({ caption, rows, showReview }) => (
@@ -108,11 +137,28 @@ const ChainTable = ({ caption, rows, showReview }) => (
         { key: 'l', content: r.level },
         { key: 'a', content: r.asil },
         { key: 's', content: r.summary },
-        ...(showReview ? [{ key: 'r', content: reviewText(r.review) }] : []),
+        ...(showReview ? [{ key: 'r', content: <ReviewCell review={r.review} /> }] : []),
       ],
     }))}
     emptyView={<Text>None</Text>}
   />
+);
+
+const describeClass = (c) => (c ? `${LEVEL_NAME[c.level] || c.level}${c.asil ? `, ASIL ${c.asil}` : ''}${c.result ? `, result ${c.result}` : ''}` : 'not in the trace');
+
+const History = ({ history }) => (
+  history && history.length > 0 ? (
+    <Stack space="space.050">
+      <Heading size="xsmall">Classification history</Heading>
+      {history.map((h, i) => (
+        <Inline key={i} space="space.050" alignBlock="center">
+          <Text>{h.at.slice(0, 10)}</Text>
+          <User accountId={h.by} />
+          <Text>{describeClass(h.from)} to {describeClass(h.to)}</Text>
+        </Inline>
+      ))}
+    </Stack>
+  ) : null
 );
 
 const App = () => {
@@ -135,9 +181,16 @@ const App = () => {
 
   useEffect(() => { run('getIssueReport'); }, []);
 
-  const save = async (level, asil) => {
+  const save = async (level, asil, result) => {
     setSaving(true);
-    const ok = await run('saveClassification', { level, asil });
+    const ok = await run('saveClassification', { level, asil, result });
+    setSaving(false);
+    if (ok) setEditing(false);
+  };
+
+  const remove = async () => {
+    setSaving(true);
+    const ok = await run('removeClassification');
     setSaving(false);
     if (ok) setEditing(false);
   };
@@ -156,13 +209,14 @@ const App = () => {
       <Stack space="space.200">
         {!report.classified && <Text>This issue is not part of a safety trace yet. Classify it to include it in Trace Guard checks.</Text>}
         <ClassificationForm
-          initialLevel={report.level}
-          initialAsil={report.asilRaw}
+          initial={report}
           onSave={save}
+          onRemove={report.classified ? remove : null}
           onCancel={report.classified ? () => setEditing(false) : null}
           saving={saving}
           error={error}
         />
+        <History history={report.history} />
       </Stack>
     );
   }
@@ -175,10 +229,15 @@ const App = () => {
         {report.isRequirement && (
           <Lozenge appearance={report.asil === 'not set' ? 'removed' : 'default'}>ASIL {report.asil}</Lozenge>
         )}
+        {report.level === 'test' && (
+          <Lozenge appearance={report.result === 'pass' ? 'success' : report.result === 'fail' ? 'removed' : 'default'}>
+            {report.result ? `Result: ${report.result}` : 'Result: from Jira status'}
+          </Lozenge>
+        )}
         {highCount === 0
           ? <Lozenge appearance="success">No blocking findings</Lozenge>
           : <Lozenge appearance="removed">{highCount} blocking</Lozenge>}
-        <Button appearance="subtle" onClick={() => setEditing(true)}>Edit classification</Button>
+        {report.canEdit && <Button appearance="subtle" onClick={() => setEditing(true)}>Edit classification</Button>}
       </Inline>
 
       {error && <SectionMessage appearance="error"><Text>{error}</Text></SectionMessage>}
@@ -187,11 +246,15 @@ const App = () => {
       {report.findings.map((f, i) => (
         <SectionMessage key={`${f.rule}-${f.key}-${i}`} appearance={SEVERITY_APPEARANCE[f.severity]} title={RULE_TITLE[f.rule] || f.rule}>
           <Text>{f.key === report.issueKey ? '' : `${f.key}: `}{f.message}</Text>
-          {f.rule === 'suspect' && f.key === report.issueKey && f.related.map((p) => (
+          {f.related && f.related.length > 0 && <KeyList keys={f.related} />}
+          {f.rule === 'suspect' && f.key === report.issueKey && report.canEdit && f.related.map((p) => (
             <Button key={p} onClick={() => ack(p)} isDisabled={busyAck === p}>
               {busyAck === p ? 'Saving...' : `I reviewed this against ${p}`}
             </Button>
           ))}
+          {f.rule === 'suspect' && f.key === report.issueKey && !report.canEdit && (
+            <Text>Someone who can edit this issue can record the review.</Text>
+          )}
         </SectionMessage>
       ))}
 
@@ -201,7 +264,13 @@ const App = () => {
       <Heading size="small">If this issue changes</Heading>
       {report.impact.length === 0
         ? <Text>Nothing is traced below it.</Text>
-        : <Text><Strong>{report.impact.length}</Strong> downstream items would need review: {report.impact.map((x) => x.key).join(', ')}</Text>}
+        : (
+          <Stack space="space.050">
+            <Text><Strong>{report.impact.length}</Strong> downstream items would need review:</Text>
+            <KeyList keys={report.impact.map((x) => x.key)} />
+          </Stack>
+        )}
+      <History history={report.history} />
       <Text>The project report is in the project's Trace Guard tab (under More if it is hidden).</Text>
     </Stack>
   );

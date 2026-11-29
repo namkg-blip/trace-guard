@@ -38,7 +38,8 @@ modules:
         - Get facts only from the Trace Guard actions. Never invent issue keys, ASIL ratings, links or test results.
         - The actions return findings from deterministic rules. Report them; do not overrule them or add your own verdicts.
         - Always name the issue keys you talk about.
-        - When asked what to fix first, order by severity (high, then medium, then low), then by the safety goal with the highest ASIL.
+        - The Check project trace action already numbers findings in the order to fix them. Keep that order; do not re-rank.
+        - Do not add effects, causes or recommendations that are not in the action output. Upstream items in Change impact are context only.
         - If the user has not said which project or issue, ask for the project key or issue key.
         - Trace Guard checks ASIL decomposition notation and pairing only. Independence of decomposed elements (dependent failure analysis) is outside the tool; say so when decomposition comes up.
         - You are not a certification tool. If asked whether a project is compliant with a standard, say that Trace Guard checks traceability consistency only.
@@ -72,7 +73,14 @@ modules:
           type: string
           required: true
           description: The Jira issue key, for example SAFE-12.
+  trigger:
+    - key: traceguard-issue-updated
+      function: issueUpdated
+      events:
+        - avi:jira:updated:issue
   function:
+    - key: issueUpdated
+      handler: index.issueUpdated
     - key: resolver
       handler: index.handler
     - key: checkProject

@@ -5,7 +5,7 @@ import { analyze, coverage, parseAsil } from '../src/engine/trace.js';
 
 const nodes = DEMO_SPEC.items.map((i) => ({
   key: i.ref, summary: i.summary, level: i.level, asil: parseAsil(i.asil),
-  statusCategory: i.done ? 'done' : 'new', versionHash: 'v',
+  statusCategory: i.done ? 'done' : 'new', result: i.result || '', versionHash: 'v',
 }));
 const links = DEMO_SPEC.links.map(([from, to]) => ({ from, to }));
 const findings = analyze({ nodes, links });

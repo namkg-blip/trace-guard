@@ -2,7 +2,7 @@
  * Fictional demo safety case for made-up vehicle features: a power seat, its backrest lock and a brake light.
  * Nothing here comes from a real vehicle, supplier or company. The ratings are invented for the demo.
  *
- * Deliberate gaps (five of the ten rules show up right away; the suspect rule appears after you edit a parent):
+ * Deliberate gaps (five of the twelve rules show up right away; the suspect rule appears after you edit a parent):
  *  - TSR-PS-3 has ASIL A under an ASIL C requirement with no decomposition, and no test
  *  - TSR-BR-1 / TSR-BR-2 split ASIL D into B(D) + A(D), which is not a valid pair
  *  - TST-BL-2 is a test with no parent
@@ -22,8 +22,8 @@ export const DEMO_SPEC = {
       description: 'A speed monitor in the body controller, independent of the seat ECU, shall open the seat motor supply relay while the vehicle speed is above the threshold.' },
     { ref: 'DES-PS-1', level: 'design', summary: 'Seat ECU motor driver enable logic', description: 'Design note for the motor driver enable path.' },
     { ref: 'DES-PS-2', level: 'design', summary: 'Body controller relay output for seat motor supply', description: 'Design note for the independent relay path.' },
-    { ref: 'TST-PS-1', level: 'test', done: true, summary: 'HIL test: motor cut-off at speed threshold', description: 'Verifies TSR for motor power cut-off timing.' },
-    { ref: 'TST-PS-2', level: 'test', done: true, summary: 'Bench test: relay opens above threshold with seat ECU disconnected', description: 'Verifies the independent path.' },
+    { ref: 'TST-PS-1', level: 'test', done: true, result: 'pass', summary: 'HIL test: motor cut-off at speed threshold', description: 'Verifies TSR for motor power cut-off timing.' },
+    { ref: 'TST-PS-2', level: 'test', done: true, result: 'pass', summary: 'Bench test: relay opens above threshold with seat ECU disconnected', description: 'Verifies the independent path.' },
 
     // Power seat: a requirement whose ASIL is too low and which has no test
     { ref: 'FSR-PS-2', level: 'fsr', asil: 'C', summary: 'Check seat position commands for plausibility',
@@ -43,8 +43,8 @@ export const DEMO_SPEC = {
       description: 'The driver shall stop if the measured current does not match the commanded state.' },
     { ref: 'DES-BR-1', level: 'design', summary: 'Dual switch input stage', description: 'Design note for the switch inputs.' },
     { ref: 'DES-BR-2', level: 'design', summary: 'Actuator current monitor', description: 'Design note for the current monitor.' },
-    { ref: 'TST-BR-1', level: 'test', done: true, summary: 'Test: single switch fault does not release', description: 'Verifies dual-channel release.' },
-    { ref: 'TST-BR-2', level: 'test', done: true, summary: 'Test: current mismatch stops actuator', description: 'Verifies current monitoring.' },
+    { ref: 'TST-BR-1', level: 'test', done: true, result: 'pass', summary: 'Test: single switch fault does not release', description: 'Verifies dual-channel release.' },
+    { ref: 'TST-BR-2', level: 'test', done: true, result: 'pass', summary: 'Test: current mismatch stops actuator', description: 'Verifies current monitoring.' },
 
     // Brake light: open test and an orphan test
     { ref: 'SG-BL', level: 'safety-goal', asil: 'B', summary: 'Brake light: avoid total loss of brake light indication when braking',
@@ -55,7 +55,7 @@ export const DEMO_SPEC = {
       description: 'The rear lamp controller shall enable the fallback segment within 100 ms of the fault flag while the brake pedal is pressed.' },
     { ref: 'DES-BL-1', level: 'design', summary: 'Fallback segment LED driver', description: 'Design note for the fallback segment.' },
     { ref: 'TST-BL-1', level: 'test', summary: 'Test: fallback segment lights on driver fault while braking', description: 'Verifies the fallback path. Not run yet.' },
-    { ref: 'TST-BL-2', level: 'test', done: true, summary: 'Endurance test: lamp on/off cycles', description: 'A test that is not traced to any requirement.' },
+    { ref: 'TST-BL-2', level: 'test', done: true, result: 'pass', summary: 'Endurance test: lamp on/off cycles', description: 'A test that is not traced to any requirement.' },
   ],
   links: [
     ['SG-PS', 'FSR-PS-1'], ['FSR-PS-1', 'TSR-PS-1'], ['FSR-PS-1', 'TSR-PS-2'],

@@ -192,7 +192,17 @@ test('coverage counts traced requirements and passed tests separately', () => {
   m.nodes[2] = n('TSR-1', 'tsr', 'B');
   m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'new' });
   const c = coverage(m, analyze(m));
-  assert.deepEqual(c, [{ key: 'SG-1', summary: 'SG-1', asil: 'D', requirements: 2, clean: 1, goalClean: true, tests: 1, testsPassed: 0 }]);
+  assert.deepEqual(c, [{ key: 'SG-1', summary: 'SG-1', asil: 'D', requirements: 2, clean: 1, goalClean: true, tsrs: 1, tsrsVerified: 0 }]);
+});
+
+test('a TSR with no test counts as not verified even when every existing test passed', () => {
+  const m = clean();
+  addTsr(m, 'TSR-2', 'D', 'FSR-1');
+  m.links = m.links.filter((l) => l.to !== 'T-TSR-2');
+  m.nodes = m.nodes.filter((x) => x.key !== 'T-TSR-2');
+  const c = coverage(m, analyze(m))[0];
+  assert.equal(c.tsrs, 2);
+  assert.equal(c.tsrsVerified, 1);
 });
 
 test('a decomposition error counts against both children in coverage', () => {
@@ -212,4 +222,86 @@ test('goalsOf walks upstream to the safety goals', () => {
   const m = clean();
   assert.deepEqual(goalsOf(m, 'TST-1'), ['SG-1']);
   assert.deepEqual(goalsOf(m, 'SG-1'), ['SG-1']);
+});
+
+// ---------- R2 additions ----------
+test('repeated decomposition B(D) -> B(D) + QM(D) is valid', () => {
+  const m = {
+    nodes: [n('SG-1', 'safety-goal', 'D'), n('FSR-1', 'fsr', 'B(D)'), n('FSR-2', 'fsr', 'B(D)')],
+    links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'SG-1', to: 'FSR-2' }],
+  };
+  addTsr(m, 'TSR-1', 'B(D)', 'FSR-1');
+  addTsr(m, 'TSR-2', 'QM(D)', 'FSR-1');
+  addTsr(m, 'TSR-3', 'B(D)', 'FSR-2');
+  assert.deepEqual(analyze(m), []);
+});
+
+test('a decomposed rating higher than the rating it splits is reported', () => {
+  const m = {
+    nodes: [n('SG-1', 'safety-goal', 'D'), n('FSR-1', 'fsr', 'B(D)'), n('FSR-2', 'fsr', 'B(D)')],
+    links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'SG-1', to: 'FSR-2' }],
+  };
+  addTsr(m, 'TSR-1', 'C(D)', 'FSR-1');
+  addTsr(m, 'TSR-2', 'QM(D)', 'FSR-1');
+  addTsr(m, 'TSR-3', 'B(D)', 'FSR-2');
+  assert.ok(rules(analyze(m), 'TSR-1').includes('decomposition-source'));
+});
+
+test('dropping the bracket below a decomposed parent is a medium finding', () => {
+  const m = {
+    nodes: [n('SG-1', 'safety-goal', 'D'), n('FSR-1', 'fsr', 'B(D)'), n('FSR-2', 'fsr', 'B(D)')],
+    links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'SG-1', to: 'FSR-2' }],
+  };
+  addTsr(m, 'TSR-1', 'B', 'FSR-1');
+  addTsr(m, 'TSR-2', 'B(D)', 'FSR-2');
+  const f = analyze(m);
+  assert.deepEqual(rules(f, 'TSR-1'), ['decomposition-notation-lost']);
+  assert.equal(f.find((x) => x.key === 'TSR-1').severity, 'medium');
+});
+
+test('decomposed parts that share a child are flagged for an independence check', () => {
+  const m = clean();
+  m.nodes[2] = n('TSR-1', 'tsr', 'B(D)');
+  addTsr(m, 'TSR-2', 'B(D)', 'FSR-1');
+  m.links.push({ from: 'TSR-2', to: 'DES-1' });
+  const f = analyze(m);
+  assert.deepEqual(rules(f, 'FSR-1'), ['decomposition-shared']);
+  assert.match(f.find((x) => x.key === 'FSR-1').message, /DES-1/);
+});
+
+test('an item linked only to another project is not called an orphan', () => {
+  const m = clean();
+  m.nodes[0] = undefined;
+  m.nodes = m.nodes.filter(Boolean);
+  m.links = m.links.filter((l) => l.from !== 'SG-1');
+  m.nodes[0] = { ...m.nodes[0], externalLinks: ['HARA-7'] };
+  assert.deepEqual(rules(analyze(m), 'FSR-1'), ['upstream-outside']);
+});
+
+test('a recorded test result wins over the Jira status', () => {
+  const m = clean();
+  m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'new', result: 'pass' });
+  assert.deepEqual(analyze(m), []);
+  m.nodes[4] = n('TST-1', 'test', null, { statusCategory: 'done', result: 'fail' });
+  assert.deepEqual(rules(analyze(m), 'TST-1'), ['test-not-passed']);
+  assert.equal(coverage(m, analyze(m))[0].tsrsVerified, 0);
+});
+
+test('a safety goal written with a decomposition bracket is reported', () => {
+  const m = clean();
+  m.nodes[0] = n('SG-1', 'safety-goal', 'B(D)');
+  assert.ok(rules(analyze(m), 'SG-1').includes('decomposition-source'));
+});
+
+test('ties between equally rated parents are resolved the same way every time', () => {
+  const m = {
+    nodes: [n('SG-1', 'safety-goal', 'D'), n('FSR-2', 'fsr', 'B(D)'), n('FSR-1', 'fsr', 'B(D)')],
+    links: [{ from: 'SG-1', to: 'FSR-1' }, { from: 'SG-1', to: 'FSR-2' }],
+  };
+  addTsr(m, 'TSR-1', 'A(D)', 'FSR-1');
+  m.links.push({ from: 'FSR-2', to: 'TSR-1' });
+  const a = analyze(m).filter((f) => f.key === 'TSR-1');
+  m.nodes.reverse();
+  const b = analyze(m).filter((f) => f.key === 'TSR-1');
+  assert.deepEqual(a, b);
 });

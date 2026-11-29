@@ -2,29 +2,36 @@
  * Data layer: reads Jira issues and links and turns them into the engine model.
  *
  * Where Trace Guard keeps its data
- *  - Level and ASIL: an issue entity property "traceguard" ({ level, asil }).
- *    The manifest indexes it, so JQL works: issue.property[traceguard].level = "tsr"
- *  - Links: ordinary Jira issue links of any type. Direction is decided by level
- *    (the higher level is upstream), so teams keep the link types they already use.
- *  - Review baselines for suspect links: Forge key-value storage, one document per project.
+ *  - Level, ASIL and (for tests) result: an issue entity property "traceguard"
+ *    ({ level, asil, result }). The manifest indexes it, so JQL works:
+ *    issue.property[traceguard].level = "tsr"
+ *  - Links: ordinary Jira issue links. By default every link type except blocks, duplicates,
+ *    clones and splits counts; a project can choose its own trace link types. Direction is
+ *    decided by level (the higher level is upstream).
+ *  - Forge key-value storage, one key per record so concurrent users never overwrite each other:
+ *      ack:<project>:<parent>:<child>   review baseline of one trace link
+ *      cls:<issue>                      classification history of one issue
+ *      cfg:<project>                    project settings (trace link types)
+ *      seeded-<project>                 demo data marker
  *
- * All product calls use asUser(), so Jira applies the viewer's own permissions.
+ * All product calls from the UI and Rovo use asUser(), so Jira applies the viewer's own
+ * permissions. The issue-updated trigger has no user and reads as the app.
  */
 import api, { route } from '@forge/api';
-import { kvs } from '@forge/kvs';
+import { kvs, WhereConditions } from '@forge/kvs';
 import { createHash } from 'crypto';
 import { LEVELS, parseAsil } from '../engine/trace.js';
 
 export const PROPERTY_KEY = 'traceguard';
 const MAX_ISSUES = 1000;
 const ISSUE_FIELDS = ['summary', 'description', 'status', 'resolution', 'issuelinks', 'issuetype', 'project'];
+const TEST_RESULTS = ['pass', 'fail', ''];
 
-// Link types that never mean "this traces to that". Everything else (relates, implements,
-// verifies, custom types) is treated as a trace link.
-const NON_TRACE_LINK = /block|duplicat|clone|split/i;
+// Default: link types that never mean "this traces to that". Everything else counts.
+export const NON_TRACE_LINK = /block|duplicat|clone|split/i;
 
-async function jira(method, path, body) {
-  const res = await api.asUser().requestJira(path, {
+async function request(asWho, method, path, body) {
+  const res = await asWho.requestJira(path, {
     method,
     headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -32,9 +39,22 @@ async function jira(method, path, body) {
   if (res.status === 204) return null;
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`Jira ${method} failed (${res.status}): ${text.slice(0, 300)}`);
+    const err = new Error(`Jira ${method} failed (${res.status}): ${text.slice(0, 300)}`);
+    err.status = res.status;
+    throw err;
   }
   return text ? JSON.parse(text) : null;
+}
+const jira = (method, path, body) => request(api.asUser(), method, path, body);
+const jiraAsApp = (method, path, body) => request(api.asApp(), method, path, body);
+
+/** Run async jobs a few at a time, to stay well inside Jira's rate limits. */
+async function inBatches(items, size, fn) {
+  const out = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(...(await Promise.all(items.slice(i, i + size).map(fn))));
+  }
+  return out;
 }
 
 /** Flatten Atlassian Document Format to plain text (for hashing and for Rovo answers). */
@@ -48,7 +68,7 @@ export function adfToText(node) {
 
 export function versionHash(summary, descriptionText, asilText) {
   return createHash('sha256')
-    .update(`${summary}\u0000${descriptionText.trim()}\u0000${asilText || ''}`)
+    .update(`${summary}\u0000${(descriptionText || '').trim()}\u0000${asilText || ''}`)
     .digest('hex')
     .slice(0, 16);
 }
@@ -57,6 +77,36 @@ function statusCategory(fields) {
   const key = fields.status && fields.status.statusCategory && fields.status.statusCategory.key;
   return key || 'new';
 }
+
+// ---------- settings ----------
+
+const cfgKey = (projectKey) => `cfg:${projectKey}`;
+
+export async function getSettings(projectKey) {
+  return (await kvs.get(cfgKey(projectKey))) || { traceLinkTypes: null };
+}
+
+/** traceLinkTypes: array of link type names, or null for the default rule. */
+export async function saveSettings(projectKey, traceLinkTypes) {
+  const value = { traceLinkTypes: Array.isArray(traceLinkTypes) && traceLinkTypes.length ? traceLinkTypes : null };
+  await kvs.set(cfgKey(projectKey), value);
+  return value;
+}
+
+export async function listLinkTypes() {
+  const res = await jira('GET', route`/rest/api/3/issueLinkType`);
+  return (res.issueLinkTypes || []).map((t) => ({ name: t.name, defaultTrace: !NON_TRACE_LINK.test(t.name) }));
+}
+
+function linkTypeFilter(settings) {
+  if (settings && Array.isArray(settings.traceLinkTypes) && settings.traceLinkTypes.length) {
+    const allowed = new Set(settings.traceLinkTypes);
+    return (name) => allowed.has(name);
+  }
+  return (name) => !NON_TRACE_LINK.test(name || '');
+}
+
+// ---------- reading the project ----------
 
 /** Load every classified issue in a project (paginated, capped at MAX_ISSUES). */
 async function searchClassified(projectKey) {
@@ -89,23 +139,36 @@ function toNode(issue) {
     level: LEVELS.includes(prop.level) ? prop.level : null,
     asilText: prop.asil || '',
     asil: parseAsil(prop.asil),
+    result: TEST_RESULTS.includes(prop.result) ? prop.result : '',
     statusCategory: statusCategory(f),
     status: f.status ? f.status.name : '',
     resolution: f.resolution ? f.resolution.name : '',
     versionHash: versionHash(f.summary, description, prop.asil),
+    externalLinks: [],
   };
 }
 
-/** Links between two classified issues; the higher level is the upstream end. */
-function toLinks(issues, byKey) {
+const projectOf = (key) => String(key).split('-')[0];
+
+/**
+ * Links between two classified issues; the higher level is the upstream end.
+ * Links to issues in other projects are recorded on the node (externalLinks), so the
+ * engine can say "traced outside this project" instead of "orphan".
+ */
+function toLinks(issues, byKey, projectKey, isTraceType) {
   const rank = (k) => LEVELS.indexOf(byKey.get(k).level);
   const seen = new Set();
   const links = [];
   for (const issue of issues) {
+    const node = byKey.get(issue.key);
     for (const l of issue.fields.issuelinks || []) {
       const other = (l.outwardIssue || l.inwardIssue || {}).key;
-      if (!other || !byKey.has(other)) continue;
-      if (l.type && NON_TRACE_LINK.test(l.type.name || '')) continue;
+      if (!other) continue;
+      if (l.type && !isTraceType(l.type.name)) continue;
+      if (!byKey.has(other)) {
+        if (projectOf(other) !== projectKey && !node.externalLinks.includes(other)) node.externalLinks.push(other);
+        continue;
+      }
       let from = issue.key;
       let to = other;
       if (rank(from) === rank(to)) continue; // same-level links are not trace links
@@ -119,22 +182,44 @@ function toLinks(issues, byKey) {
   return links;
 }
 
-const ackStoreKey = (projectKey) => `acks-${projectKey}`;
+// ---------- review baselines ----------
+
+const ackPrefix = (projectKey) => `ack:${projectKey}:`;
+const ackKey = (projectKey, from, to) => `${ackPrefix(projectKey)}${from}:${to}`;
+
+/** All baselines of a project as { "PARENT->CHILD": baseline }. */
+async function loadAcks(projectKey) {
+  const acks = {};
+  let cursor;
+  do {
+    let q = kvs.query().where('key', WhereConditions.beginsWith(ackPrefix(projectKey))).limit(100);
+    if (cursor) q = q.cursor(cursor);
+    const page = await q.getMany();
+    for (const r of page.results || []) {
+      const [from, to] = r.key.slice(ackPrefix(projectKey).length).split(':');
+      acks[`${from}->${to}`] = r.value;
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
+  // Baselines written by the first version of the app lived in one document per project.
+  const legacy = await kvs.get(`acks-${projectKey}`);
+  if (legacy) for (const [k, v] of Object.entries(legacy)) if (!acks[k]) acks[k] = v;
+  return acks;
+}
 
 /**
  * Load the whole trace model for a project.
  *
  * options.createBaselines (default true): links seen for the first time get an automatic
- * baseline { h, auto: true, at } with the parent's current version, so later edits to the
- * parent show up as suspect links. The Rovo actions pass false, so a read-only question
- * never writes to storage.
+ * baseline { h, auto: true, at } with the parent's current version. The Rovo actions pass
+ * false, so a read-only question never writes to storage.
  *
  * options.overlay: an issue key to read directly. Right after someone classifies an issue,
  * the JQL index can lag a few seconds; reading that issue directly keeps the panel honest.
  */
 export async function loadProject(projectKey, options = {}) {
   const { createBaselines = true, overlay = null } = options;
-  const { issues, truncated } = await searchClassified(projectKey);
+  const [{ issues, truncated }, settings] = await Promise.all([searchClassified(projectKey), getSettings(projectKey)]);
   if (overlay) {
     const direct = await jira('GET', route`/rest/api/3/issue/${overlay}?fields=${ISSUE_FIELDS.join(',')}&properties=${PROPERTY_KEY}`);
     const i = issues.findIndex((x) => x.key === direct.key);
@@ -144,54 +229,81 @@ export async function loadProject(projectKey, options = {}) {
   }
   const nodes = issues.map(toNode).filter((n) => n.level);
   const byKey = new Map(nodes.map((n) => [n.key, n]));
-  const links = toLinks(issues.filter((i) => byKey.has(i.key)), byKey);
+  const links = toLinks(issues.filter((i) => byKey.has(i.key)), byKey, projectKey, linkTypeFilter(settings));
 
-  const acks = (await kvs.get(ackStoreKey(projectKey))) || {};
+  const acks = await loadAcks(projectKey);
   if (createBaselines) {
-    let changed = false;
     const now = new Date().toISOString();
-    for (const l of links) {
-      const id = `${l.from}->${l.to}`;
-      if (!acks[id]) {
-        acks[id] = { h: byKey.get(l.from).versionHash, auto: true, at: now };
-        changed = true;
-      }
-    }
-    if (changed) await kvs.set(ackStoreKey(projectKey), acks);
+    const missing = links.filter((l) => !acks[`${l.from}->${l.to}`]);
+    await inBatches(missing, 10, async (l) => {
+      const value = { h: byKey.get(l.from).versionHash, auto: true, at: now };
+      acks[`${l.from}->${l.to}`] = value;
+      await kvs.set(ackKey(projectKey, l.from, l.to), value);
+    });
   }
-  return { nodes, links, acks, truncated };
+  return { nodes, links, acks, truncated, settings };
 }
 
-async function canEdit(issueKey) {
+async function canEditIssue(issueKey) {
   const res = await jira('GET', route`/rest/api/3/mypermissions?issueKey=${issueKey}&permissions=EDIT_ISSUES`);
   return Boolean(res.permissions && res.permissions.EDIT_ISSUES && res.permissions.EDIT_ISSUES.havePermission);
 }
+export { canEditIssue };
 
 /**
  * Record that a person reviewed child `to` against parent `from` in its current version.
  * Only someone who may edit the child can do this, and only for a real trace link.
- * The record keeps who and when, so the review is auditable.
+ * The record keeps who and when, so the review is auditable. One key per link, so two
+ * people reviewing different links at the same time never overwrite each other.
  */
 export async function acknowledge(projectKey, from, to, accountId) {
-  if (!(await canEdit(to))) throw new Error(`You need permission to edit ${to} to record a review.`);
+  if (!(await canEditIssue(to))) throw new Error(`You need permission to edit ${to} to record a review.`);
   const model = await loadProject(projectKey);
   if (!model.links.some((l) => l.from === from && l.to === to)) {
     throw new Error(`${from} is not traced directly above ${to}.`);
   }
   const parent = model.nodes.find((n) => n.key === from);
-  const acks = (await kvs.get(ackStoreKey(projectKey))) || {};
-  acks[`${from}->${to}`] = { h: parent.versionHash, by: accountId || 'unknown', at: new Date().toISOString() };
-  await kvs.set(ackStoreKey(projectKey), acks);
+  await kvs.set(ackKey(projectKey, from, to), { h: parent.versionHash, by: accountId || 'unknown', at: new Date().toISOString() });
 }
 
-export async function setClassification(issueKey, level, asil) {
+// ---------- classification ----------
+
+const clsKey = (issueKey) => `cls:${issueKey}`;
+
+export async function getHistory(issueKey) {
+  return (await kvs.get(clsKey(issueKey))) || [];
+}
+
+/** Save level / ASIL / test result and append the change to the issue's classification history. */
+export async function setClassification(issueKey, level, asil, result, accountId) {
   if (!LEVELS.includes(level)) throw new Error(`Unknown level: ${level}`);
   const parsed = parseAsil(asil);
   if (parsed.invalid) throw new Error(`ASIL "${asil}" is not readable. Use QM, A-D, or a decomposition such as B(D).`);
-  await jira('PUT', route`/rest/api/3/issue/${issueKey}/properties/${PROPERTY_KEY}`, {
+  if (level === 'safety-goal' && parsed.decomposedFrom) throw new Error('A safety goal is not decomposed; choose its ASIL without a decomposition.');
+  const value = {
     level,
     asil: parsed.rating ? (parsed.decomposedFrom ? `${parsed.rating}(${parsed.decomposedFrom})` : parsed.rating) : '',
+    result: level === 'test' && TEST_RESULTS.includes(result) ? result : '',
+  };
+  const before = await getIssueBasics(issueKey);
+  await jira('PUT', route`/rest/api/3/issue/${issueKey}/properties/${PROPERTY_KEY}`, value);
+  const history = await getHistory(issueKey);
+  history.unshift({
+    by: accountId || 'unknown',
+    at: new Date().toISOString(),
+    from: before.level ? { level: before.level, asil: before.asil, result: before.result } : null,
+    to: value,
   });
+  await kvs.set(clsKey(issueKey), history.slice(0, 50));
+}
+
+/** Take an issue out of the trace (deletes its property; history keeps the removal). */
+export async function removeClassification(issueKey, accountId) {
+  const before = await getIssueBasics(issueKey);
+  await jira('DELETE', route`/rest/api/3/issue/${issueKey}/properties/${PROPERTY_KEY}`);
+  const history = await getHistory(issueKey);
+  history.unshift({ by: accountId || 'unknown', at: new Date().toISOString(), from: before.level ? { level: before.level, asil: before.asil, result: before.result } : null, to: null });
+  await kvs.set(clsKey(issueKey), history.slice(0, 50));
 }
 
 export async function getIssueBasics(issueKey) {
@@ -202,7 +314,42 @@ export async function getIssueBasics(issueKey) {
     projectKey: issue.fields.project.key,
     level: prop.level || null,
     asil: prop.asil || '',
+    result: prop.result || '',
   };
+}
+
+// ---------- trigger: parent changed before anyone looked ----------
+
+/**
+ * Called by the avi:jira:updated:issue trigger. If a classified issue's summary or description
+ * changes and a trace link below it has no baseline yet (nobody has opened Trace Guard since the
+ * link was made), store a baseline that cannot match, so the child shows as suspect.
+ * Runs as the app, because triggers have no user. It only reads issue properties and links.
+ */
+export async function onIssueUpdated(event) {
+  const items = (event.changelog && event.changelog.items) || [];
+  if (!items.some((it) => ['summary', 'description'].includes(String(it.field).toLowerCase()))) return;
+  const key = event.issue && event.issue.key;
+  if (!key) return;
+  const issue = await jiraAsApp('GET', route`/rest/api/3/issue/${key}?fields=issuelinks,project&properties=${PROPERTY_KEY}`);
+  const prop = issue.properties && issue.properties[PROPERTY_KEY];
+  if (!prop || !LEVELS.includes(prop.level)) return;
+  const projectKey = issue.fields.project.key;
+  const settings = await getSettings(projectKey);
+  const isTraceType = linkTypeFilter(settings);
+  const myRank = LEVELS.indexOf(prop.level);
+  const others = (issue.fields.issuelinks || [])
+    .filter((l) => !l.type || isTraceType(l.type.name))
+    .map((l) => (l.outwardIssue || l.inwardIssue || {}).key)
+    .filter((k) => k && projectOf(k) === projectKey);
+  await inBatches([...new Set(others)], 5, async (child) => {
+    const existing = await kvs.get(ackKey(projectKey, key, child));
+    if (existing) return; // the normal hash comparison already covers it
+    const c = await jiraAsApp('GET', route`/rest/api/3/issue/${child}?fields=summary&properties=${PROPERTY_KEY}`);
+    const cp = c.properties && c.properties[PROPERTY_KEY];
+    if (!cp || LEVELS.indexOf(cp.level) <= myRank) return; // not below this issue
+    await kvs.set(ackKey(projectKey, key, child), { h: 'changed-before-first-baseline', auto: true, at: new Date().toISOString() });
+  });
 }
 
 // ---------- demo data ----------
@@ -210,8 +357,7 @@ export async function getIssueBasics(issueKey) {
 async function pickIssueType(projectKey) {
   const res = await jira('GET', route`/rest/api/3/issue/createmeta/${projectKey}/issuetypes`);
   const types = (res.issueTypes || res.values || []).filter((t) => !t.subtask);
-  // Prefer a standard work item (hierarchy level 0, not an epic), then the Task or Story type
-  // in any language, by sorting on the hierarchy level the site reports.
+  // Prefer a standard work item (hierarchy level 0, not an epic), then Task or Story by name.
   const standard = types.filter((t) => t.hierarchyLevel === 0);
   const preferred = standard.find((t) => /^(task|story)$/i.test(t.name)) || standard[0]
     || types.find((t) => /^(task|story)$/i.test(t.name)) || types[0];
@@ -219,11 +365,12 @@ async function pickIssueType(projectKey) {
   return preferred.id;
 }
 
-async function pickLinkType() {
+async function pickLinkType(projectKey) {
   const res = await jira('GET', route`/rest/api/3/issueLinkType`);
-  const types = res.issueLinkTypes || [];
-  const t = types.find((x) => /relates/i.test(x.name)) || types[0];
-  if (!t) throw new Error('No issue link types are available on this site.');
+  const isTraceType = linkTypeFilter(await getSettings(projectKey));
+  const usable = (res.issueLinkTypes || []).filter((x) => isTraceType(x.name));
+  const t = usable.find((x) => /relates/i.test(x.name)) || usable[0];
+  if (!t) throw new Error('No issue link type on this site counts as a trace link. Check the Trace Guard link type setting.');
   return t.name;
 }
 
@@ -238,50 +385,56 @@ async function closeIssue(key) {
   if (t) await jira('POST', route`/rest/api/3/issue/${key}/transitions`, { transition: { id: t.id } });
 }
 
+export const DEMO_MARKER = (projectKey) => `seeded-${projectKey}`;
+
 /**
  * Create a small, fictional safety case in the current project.
  * It contains clean chains and a few deliberate gaps (see demo-spec.js for which rules they trigger).
  */
 export async function seedDemo(projectKey, spec) {
+  const marker = DEMO_MARKER(projectKey);
   // The JQL index can lag after a seed, so a stored marker also blocks a second click.
-  const seededKey = `seeded-${projectKey}`;
   const existing = await searchClassified(projectKey);
-  if (existing.issues.length > 0 || (await kvs.get(seededKey))) {
+  if (existing.issues.length > 0 || (await kvs.get(marker))) {
     throw new Error('This project already has Trace Guard items. Demo data is only added to an empty project.');
   }
-  await kvs.set(seededKey, { at: new Date().toISOString() });
-  const issueTypeId = await pickIssueType(projectKey);
-  const linkType = await pickLinkType();
+  await kvs.set(marker, { at: new Date().toISOString(), state: 'running' });
+  try {
+    const issueTypeId = await pickIssueType(projectKey);
+    const linkType = await pickLinkType(projectKey);
 
-  // One bulk call creates every issue with its Trace Guard property already set,
-  // which keeps the whole seed well inside the 25 second resolver limit.
-  const res = await jira('POST', route`/rest/api/3/issue/bulk`, {
-    issueUpdates: spec.items.map((item) => ({
-      fields: {
-        project: { key: projectKey },
-        issuetype: { id: issueTypeId },
-        summary: item.summary,
-        description: adf(item.description),
-      },
-      properties: [{ key: PROPERTY_KEY, value: { level: item.level, asil: item.asil || '' } }],
-    })),
-  });
-  if (res.errors && res.errors.length) {
-    throw new Error(`Some demo issues could not be created (${JSON.stringify(res.errors).slice(0, 200)}). Please try again in a new, empty project.`);
-  }
-  const created = {};
-  spec.items.forEach((item, i) => { created[item.ref] = res.issues[i].key; });
+    // One bulk call creates every issue with its Trace Guard property already set,
+    // which keeps the whole seed well inside the 25 second resolver limit.
+    const res = await jira('POST', route`/rest/api/3/issue/bulk`, {
+      issueUpdates: spec.items.map((item) => ({
+        fields: {
+          project: { key: projectKey },
+          issuetype: { id: issueTypeId },
+          summary: item.summary,
+          description: adf(item.description),
+        },
+        properties: [{ key: PROPERTY_KEY, value: { level: item.level, asil: item.asil || '', result: item.result || '' } }],
+      })),
+    });
+    if (res.errors && res.errors.length) {
+      throw new Error(`Some demo issues could not be created (${JSON.stringify(res.errors).slice(0, 200)}).`);
+    }
+    const created = {};
+    spec.items.forEach((item, i) => { created[item.ref] = res.issues[i].key; });
 
-  // Links and transitions are independent of each other, so run them in parallel.
-  await Promise.all([
-    ...spec.links.map(([fromRef, toRef]) => jira('POST', route`/rest/api/3/issueLink`, {
+    // Links and transitions, a few at a time.
+    await inBatches(spec.links, 6, ([fromRef, toRef]) => jira('POST', route`/rest/api/3/issueLink`, {
       type: { name: linkType },
       outwardIssue: { key: created[fromRef] },
       inwardIssue: { key: created[toRef] },
-    })),
-    ...spec.items.filter((item) => item.done).map((item) => closeIssue(created[item.ref])),
-  ]);
-  return created;
+    }));
+    await inBatches(spec.items.filter((item) => item.done), 3, (item) => closeIssue(created[item.ref]));
+    await kvs.set(marker, { at: new Date().toISOString(), state: 'done' });
+    return created;
+  } catch (e) {
+    // Without issues the marker would block the button forever, so remove it if nothing was made.
+    const after = await searchClassified(projectKey).catch(() => ({ issues: [] }));
+    if (after.issues.length === 0) await kvs.delete(marker);
+    throw new Error(`${e.message} If some demo issues were created, please try again in a new, empty project.`);
+  }
 }
-
-export const DEMO_MARKER = (projectKey) => `seeded-${projectKey}`;

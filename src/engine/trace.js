@@ -96,7 +96,10 @@ function strongestParent(node, g) {
   for (const pk of g.up.get(node.key)) {
     const p = g.byKey.get(pk);
     const r = p.asil && p.asil.rating;
-    if (r && (best === null || RANK[r] > RANK[best.asil.rating])) best = p;
+    // Ties go to the parent with the higher original ASIL, then the lower key, so the result is stable.
+    if (r && (best === null || RANK[r] > RANK[best.asil.rating]
+      || (RANK[r] === RANK[best.asil.rating] && (RANK[originalAsil(p)] > RANK[originalAsil(best)]
+        || (RANK[originalAsil(p)] === RANK[originalAsil(best)] && p.key.localeCompare(best.key, 'en', { numeric: true }) < 0))))) best = p;
   }
   return best;
 }
@@ -161,8 +164,13 @@ export function analyze({ nodes, links, acks = {} }) {
 
     // R2 orphan: everything except a safety goal needs a parent
     if (n.level !== 'safety-goal' && ups.length === 0) {
-      add('orphan', n.level === 'test' ? 'medium' : 'high', n.key, [],
-        `${LEVEL_LABELS[n.level]} is not traced to any upstream item.`);
+      if (n.externalLinks && n.externalLinks.length) {
+        add('upstream-outside', 'medium', n.key, n.externalLinks,
+          `${LEVEL_LABELS[n.level]} is linked only to items outside this project (${n.externalLinks.join(', ')}); Trace Guard does not follow those links, so check the trace there.`);
+      } else {
+        add('orphan', n.level === 'test' ? 'medium' : 'high', n.key, [],
+          `${LEVEL_LABELS[n.level]} is not traced to any upstream item.`);
+      }
     }
 
     // R3 wrong level: parent level not allowed (for example a goal linked straight to a test)
@@ -179,6 +187,8 @@ export function analyze({ nodes, links, acks = {} }) {
         add('asil-invalid', 'high', n.key, [], `ASIL value "${n.asil.invalid}" is not readable.`);
       } else if (!n.asil || !n.asil.rating) {
         add('asil-missing', 'high', n.key, [], 'ASIL is not set.');
+      } else if (n.level === 'safety-goal' && n.asil.decomposedFrom) {
+        add('decomposition-source', 'high', n.key, [], `A safety goal is not decomposed; write its ASIL without a bracket (found ${formatAsil(n.asil)}).`);
       } else if (n.level === 'safety-goal' && n.asil.rating === 'QM') {
         add('goal-qm', 'medium', n.key, [], 'This safety goal is rated QM. Check the rating: a QM hazard does not usually need a safety goal.');
       }
@@ -203,6 +213,9 @@ export function analyze({ nodes, links, acks = {} }) {
         } else if (RANK[n.asil.rating] < RANK[need]) {
           add('asil-lower-than-parent', 'high', n.key, [p.key],
             `ASIL ${n.asil.rating} is lower than the inherited ASIL ${need}, and no decomposition is recorded.`);
+        } else if (p.asil.decomposedFrom && n.asil.rating === need) {
+          add('decomposition-notation-lost', 'medium', n.key, [p.key],
+            `Parent ${p.key} is ${formatAsil(p.asil)}, but this requirement is written ${n.asil.rating} without the bracket. Keep ${formatAsil(p.asil)} so the decomposition (and its independence argument) stays visible.`);
         }
       }
     }
@@ -215,37 +228,50 @@ export function analyze({ nodes, links, acks = {} }) {
       const ackHash = ack && (typeof ack === 'string' ? ack : ack.h);
       if (ackHash && p.versionHash && ackHash !== p.versionHash) {
         const byPerson = ack && typeof ack === 'object' && !ack.auto;
+        const beforeFirst = ackHash === 'changed-before-first-baseline';
         add('suspect', 'high', n.key, [p.key], byPerson
           ? `${p.key} changed after this item was last reviewed against it.`
-          : `${p.key} changed after Trace Guard first recorded this link, and nobody has reviewed it since.`);
+          : beforeFirst
+            ? `${p.key} was edited after this link was made, and nobody has reviewed this item against it yet.`
+            : `${p.key} changed after Trace Guard first recorded this link, and nobody has reviewed it since.`);
       }
     }
 
     // R7 test not yet passed (status category not done)
-    if (n.level === 'test' && n.statusCategory !== 'done') {
-      add('test-open', 'low', n.key, [], 'Verification test is not completed yet.');
-    } else if (n.level === 'test' && n.resolution && NOT_PASSED.test(n.resolution)) {
-      add('test-not-passed', 'high', n.key, [], `Verification test was closed as "${n.resolution}", not as passed.`);
+    // A recorded result (pass / fail) wins. Without one, the Jira status and resolution decide.
+    if (n.level === 'test') {
+      if (n.result === 'fail') {
+        add('test-not-passed', 'high', n.key, [], 'Verification test result is recorded as failed.');
+      } else if (n.result === 'pass') {
+        // passed: nothing to report
+      } else if (n.statusCategory !== 'done') {
+        add('test-open', 'low', n.key, [], 'Verification test is not completed yet (no result recorded).');
+      } else if (n.resolution && NOT_PASSED.test(n.resolution)) {
+        add('test-not-passed', 'high', n.key, [], `Verification test was closed as "${n.resolution}", not as passed.`);
+      }
     }
   }
 
   // R8 decomposition must come in valid pairs under the same parent.
-  // The pair is checked against the parent's own rating, so a B(D) parent may split into A(D) + A(D).
-  // Children that simply repeat a decomposed parent's notation are refinement, not a new split.
+  // The pair is checked against the parent's own rating, so a B(D) parent may split into A(D) + A(D)
+  // or B(D) + QM(D). A child that only repeats a decomposed parent's notation, with no other
+  // decomposed sibling, is refinement of that requirement rather than a new split.
   for (const parent of nodes) {
     if (!parent.asil || !parent.asil.rating) continue;
-    const split = g.down
+    const decomposed = g.down
       .get(parent.key)
       .map((k) => g.byKey.get(k))
-      .filter((c) => c.asil && c.asil.decomposedFrom && !inheritsDecomposed(c, parent))
+      .filter((c) => c.asil && c.asil.decomposedFrom);
+    const newParts = decomposed.filter((c) => !inheritsDecomposed(c, parent));
+    if (newParts.length === 0) continue; // only refinement below this parent
+    const split = decomposed
       // Stable order for messages: higher rating first, then issue key.
       .sort((x, y) => RANK[y.asil.rating] - RANK[x.asil.rating] || x.key.localeCompare(y.key, 'en', { numeric: true }));
-    if (split.length === 0) continue;
     const original = originalAsil(parent);
     const keys = split.map((c) => c.key);
     if (split.length !== 2) {
       add('decomposition-pair', 'high', parent.key, keys,
-        `Decomposition of ASIL ${formatAsil(parent.asil)} needs exactly two child requirements; found ${split.length}.`);
+        `Decomposition of ASIL ${formatAsil(parent.asil)} needs exactly two child requirements; found ${split.length} (${split.map((c) => `${c.key} ${formatAsil(c.asil)}`).join(', ')}). Trace Guard checks one decomposition per parent.`);
       continue;
     }
     const written = split.map((c) => formatAsil(c.asil)).join(' + ');
@@ -257,6 +283,15 @@ export function analyze({ nodes, links, acks = {} }) {
     } else if (!pairs.some((p) => pairMatches(p, split[0].asil.rating, split[1].asil.rating))) {
       add('decomposition-pair', 'high', parent.key, keys,
         `${written} is not a valid decomposition of ASIL ${formatAsil(parent.asil)}.`);
+    } else {
+      // A valid pair: the two parts should be realised by different elements.
+      // Trace Guard cannot judge independence, but a shared child is a structural signal worth checking.
+      const below = split.map((c) => new Set(descendants(c.key, g).map((d) => d.key)));
+      const shared = [...below[0]].filter((k) => below[1].has(k)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+      if (shared.length) {
+        add('decomposition-shared', 'medium', parent.key, [...keys, ...shared],
+          `${written}: both parts trace to ${shared.join(', ')}. Decomposed parts are meant to be independent; check that sharing these items is covered by your dependent failure analysis.`);
+      }
     }
   }
 
@@ -267,7 +302,9 @@ export function analyze({ nodes, links, acks = {} }) {
  * Coverage per safety goal, two measures:
  *  - traced: requirements below the goal with no high finding. A decomposition error
  *    counts against the parent and both children.
- *  - verified: tests below the goal that are completed and not closed as failed.
+ *  - verified: technical safety requirements below the goal that have at least one
+ *    completed test (directly or below their design element) not closed as failed.
+ *    A requirement with no test at all counts as not verified.
  */
 export function coverage({ nodes, links }, findings) {
   const g = indexGraph(nodes, links);
@@ -278,12 +315,13 @@ export function coverage({ nodes, links }, findings) {
     if (f.rule === 'decomposition-pair') (f.related || []).forEach((k) => problemKeys.add(k));
   }
   const notPassed = new Set(findings.filter((f) => ['test-open', 'test-not-passed'].includes(f.rule)).map((f) => f.key));
+  const isVerified = (tsr) => descendants(tsr.key, g).some((d) => d.level === 'test' && !notPassed.has(d.key));
   return nodes
     .filter((n) => n.level === 'safety-goal')
     .map((goal) => {
       const below = descendants(goal.key, g);
       const reqs = below.filter((n) => ['fsr', 'tsr'].includes(n.level));
-      const tests = below.filter((n) => n.level === 'test');
+      const tsrs = below.filter((n) => n.level === 'tsr');
       return {
         key: goal.key,
         summary: goal.summary,
@@ -291,8 +329,8 @@ export function coverage({ nodes, links }, findings) {
         requirements: reqs.length,
         clean: reqs.filter((n) => !problemKeys.has(n.key)).length,
         goalClean: !problemKeys.has(goal.key),
-        tests: tests.length,
-        testsPassed: tests.filter((n) => !notPassed.has(n.key)).length,
+        tsrs: tsrs.length,
+        tsrsVerified: tsrs.filter(isVerified).length,
       };
     });
 }

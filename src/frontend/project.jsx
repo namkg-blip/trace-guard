@@ -15,6 +15,50 @@ const SEVERITY_FILTER = [
   { label: 'High and medium', value: 'medium' },
 ];
 
+/** Project admins choose which Jira link types count as trace links. */
+const LinkSettings = () => {
+  const [data, setData] = useState(null);
+  const [chosen, setChosen] = useState(null);
+  const [msg, setMsg] = useState(null);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open || data) return;
+    invoke('getLinkSettings').then((d) => {
+      setData(d);
+      const current = d.settings.traceLinkTypes;
+      const names = current || d.types.filter((t) => t.defaultTrace).map((t) => t.name);
+      setChosen(names.map((n) => ({ label: n, value: n })));
+    }).catch((e) => setMsg(e.message || String(e)));
+  }, [open]);
+  if (!open) return <Button appearance="subtle" onClick={() => setOpen(true)}>Trace link types</Button>;
+  if (!data) return <Spinner label="Loading link types" />;
+  const save = async () => {
+    try {
+      await invoke('saveLinkSettings', { traceLinkTypes: (chosen || []).map((o) => o.value) });
+      setMsg('Saved. Press "Re-run checks" to apply.');
+    } catch (e) {
+      setMsg(e.message || String(e));
+    }
+  };
+  return (
+    <Stack space="space.100">
+      <Heading size="small">Trace link types</Heading>
+      <Text>Links of the chosen types count as trace links in this project. By default every type except blocks, duplicates, clones and splits counts.</Text>
+      <Select
+        isMulti
+        options={data.types.map((t) => ({ label: t.name, value: t.name }))}
+        value={chosen}
+        onChange={(v) => setChosen(v || [])}
+        isDisabled={!data.canChange}
+      />
+      {data.canChange
+        ? <Button onClick={save}>Save link types</Button>
+        : <Text>Only project administrators can change this.</Text>}
+      {msg && <Text>{msg}</Text>}
+    </Stack>
+  );
+};
+
 const App = () => {
   const [report, setReport] = useState(null);
   const [error, setError] = useState(null);
@@ -93,6 +137,7 @@ const App = () => {
         <Lozenge appearance="removed">{report.bySeverity.high} high</Lozenge>
         <Lozenge appearance="moved">{report.bySeverity.medium} medium</Lozenge>
         <Lozenge>{report.bySeverity.low} low</Lozenge>
+        <Text>{report.linksReviewedByPerson} of {report.linkCount} links reviewed by a person</Text>
       </Inline>
 
       <Heading size="medium">Coverage by safety goal</Heading>
@@ -106,8 +151,8 @@ const App = () => {
             </Inline>
             <Text>Traced: {c.clean} of {c.requirements} requirements below this goal have no high findings{c.goalClean ? '' : '; the goal itself has a high finding'}.</Text>
             <ProgressBar value={c.requirements ? c.clean / c.requirements : 0} appearance={c.clean === c.requirements && c.goalClean ? 'success' : 'default'} />
-            <Text>Verified: {c.testsPassed} of {c.tests} verification tests below this goal are completed.</Text>
-            <ProgressBar value={c.tests ? c.testsPassed / c.tests : 0} appearance={c.tests > 0 && c.testsPassed === c.tests ? 'success' : 'default'} />
+            <Text>Verified: {c.tsrsVerified} of {c.tsrs} technical safety requirements below this goal have a passed test (or a completed one, if no result is recorded).</Text>
+            <ProgressBar value={c.tsrs ? c.tsrsVerified / c.tsrs : 0} appearance={c.tsrs > 0 && c.tsrsVerified === c.tsrs ? 'success' : 'default'} />
           </Box>
         ))}
       </Stack>
@@ -120,22 +165,25 @@ const App = () => {
       </Inline>
       <DynamicTable
         head={{ cells: [
-          { key: 'sev', content: 'Severity' }, { key: 'issue', content: 'Issue' }, { key: 'level', content: 'Level' },
+          { key: 'rank', content: '#' }, { key: 'sev', content: 'Severity' }, { key: 'issue', content: 'Issue' }, { key: 'level', content: 'Level' },
           { key: 'msg', content: 'Finding' }, { key: 'rel', content: 'Related' },
         ] }}
         rows={shown.map((f, i) => ({
           key: `${f.rule}-${f.key}-${i}`,
           cells: [
+            { key: 'rank', content: String(f.rank) },
             { key: 'sev', content: <Lozenge appearance={SEVERITY_LOZENGE[f.severity]}>{f.severity}</Lozenge> },
             { key: 'issue', content: <Link href={`/browse/${f.key}`}>{f.key}</Link> },
             { key: 'level', content: f.level },
             { key: 'msg', content: f.message },
-            { key: 'rel', content: (f.related || []).join(', ') },
+            { key: 'rel', content: <Inline space="space.050">{(f.related || []).map((k) => <Link key={k} href={`/browse/${k}`}>{k}</Link>)}</Inline> },
           ],
         }))}
         rowsPerPage={20}
         emptyView={<Text>No findings. Every requirement is traced and consistent.</Text>}
       />
+      <Text>Findings are numbered in the order to fix them: severity, then the highest ASIL of the safety goal above, then issue key.</Text>
+      <LinkSettings />
     </Stack>
   );
 };
