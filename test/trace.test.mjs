@@ -470,3 +470,25 @@ test('a link written against its declared direction is reported, the trace still
   assert.equal(f[0].severity, 'medium');
   assert.equal(f.filter((x) => x.rule !== 'link-direction').length, 0);
 });
+
+// The default trace link rule lives in src/data/jira.js, which imports Forge modules, so the
+// test reads the two patterns from the source text. A control character in the source (a
+// "\b" that became a backspace) once made the default rule match nothing.
+test('default trace link rule matches trace-like link type names only', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../src/data/jira.js', import.meta.url), 'utf8');
+  assert.equal(/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(src), false, 'control character in jira.js');
+  const pick = (name) => {
+    const m = src.match(new RegExp(`export const ${name} = /(.+)/i;`));
+    return new RegExp(m[1], 'i');
+  };
+  const trace = pick('DEFAULT_TRACE_LINK');
+  const never = pick('NON_TRACE_LINK');
+  const isTrace = (n) => trace.test(n) && !never.test(n);
+  for (const n of ['Relates', 'Traces', 'Verifies', 'Implements', 'Satisfies', 'Refines', 'Derives', 'Covers']) {
+    assert.equal(isTrace(n), true, n);
+  }
+  for (const n of ['Blocks', 'Duplicate', 'Cloners', 'Discovery - Connected', 'Problem/Incident', 'Action item']) {
+    assert.equal(isTrace(n), false, n);
+  }
+});

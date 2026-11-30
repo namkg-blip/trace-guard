@@ -31,7 +31,7 @@ const TEST_RESULTS = ['pass', 'fail', ''];
 
 // Default trace link types, chosen conservatively: only names that mean a trace relation.
 // Project and Jira admins can pick other types on the project page.
-export const DEFAULT_TRACE_LINK = /(relat|trace|verif|implement|satisf|refin|deriv|cover)/i;
+export const DEFAULT_TRACE_LINK = /\b(relat|trace|verif|implement|satisf|refin|deriv|cover)/i;
 // Never trace links, even if a name above would match (for example "is cloned by relates").
 export const NON_TRACE_LINK = /block|duplicat|clone|split/i;
 const isDefaultTrace = (name) => DEFAULT_TRACE_LINK.test(name || '') && !NON_TRACE_LINK.test(name || '');
