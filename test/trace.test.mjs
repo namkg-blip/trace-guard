@@ -477,7 +477,6 @@ test('a link written against its declared direction is reported, the trace still
 test('default trace link rule matches trace-like link type names only', async () => {
   const { readFile } = await import('node:fs/promises');
   const src = await readFile(new URL('../src/data/jira.js', import.meta.url), 'utf8');
-  assert.equal(/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(src), false, 'control character in jira.js');
   const pick = (name) => {
     const m = src.match(new RegExp(`export const ${name} = /(.+)/i;`));
     return new RegExp(m[1], 'i');
@@ -491,4 +490,33 @@ test('default trace link rule matches trace-like link type names only', async ()
   for (const n of ['Blocks', 'Duplicate', 'Cloners', 'Discovery - Connected', 'Problem/Incident', 'Action item']) {
     assert.equal(isTrace(n), false, n);
   }
+});
+
+// Every source, config and doc file of the app is plain text: no control characters other than
+// tab, line feed and carriage return (a "\b" once became a backspace inside a regular expression).
+test('no control characters in any app source, config or doc file', async () => {
+  const { readdir, readFile } = await import('node:fs/promises');
+  const { join, extname } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const exts = new Set(['.js', '.jsx', '.mjs', '.cjs', '.json', '.yml', '.yaml', '.md', '.svg', '']);
+  const files = [];
+  const walk = async (dir) => {
+    for (const e of await readdir(dir, { withFileTypes: true })) {
+      if (['node_modules', '.git'].includes(e.name)) continue;
+      const p = join(dir, e.name);
+      if (e.isDirectory()) await walk(p);
+      else if (exts.has(extname(e.name))) files.push(p);
+    }
+  };
+  await walk(root);
+  assert.ok(files.length >= 15, `only ${files.length} files found`);
+  const bad = [];
+  for (const f of files) {
+    const text = await readFile(f, 'utf8');
+    text.split('\n').forEach((line, i) => {
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(line)) bad.push(`${f}:${i + 1}`);
+    });
+  }
+  assert.deepEqual(bad, []);
 });
