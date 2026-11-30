@@ -64,7 +64,7 @@ resolver.define('getLinkSettings', async (req) => {
 resolver.define('saveLinkSettings', async (req) => {
   const projectKey = projectKeyOf(req);
   if (!(await isProjectAdmin(projectKey))) throw new Error('Only project or Jira administrators can change which link types count as trace links.');
-  return saveSettings(projectKey, req.payload.traceLinkTypes);
+  return saveSettings(projectKey, req.payload.traceLinkTypes, req.payload.directions);
 });
 
 export const handler = resolver.getDefinitions();

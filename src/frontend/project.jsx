@@ -19,6 +19,7 @@ const SEVERITY_FILTER = [
 const LinkSettings = () => {
   const [data, setData] = useState(null);
   const [chosen, setChosen] = useState(null);
+  const [dirs, setDirs] = useState({});
   const [msg, setMsg] = useState(null);
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -28,6 +29,7 @@ const LinkSettings = () => {
       const current = d.settings.traceLinkTypes;
       const names = current || d.types.filter((t) => t.defaultTrace).map((t) => t.name);
       setChosen(names.map((n) => ({ label: n, value: n })));
+      setDirs(d.settings.directions || {});
     }).catch((e) => setMsg(e.message || String(e)));
   }, [open]);
   if (!open) return <Button appearance="subtle" onClick={() => setOpen(true)}>Trace link types</Button>;
@@ -38,7 +40,7 @@ const LinkSettings = () => {
       return;
     }
     try {
-      await invoke('saveLinkSettings', { traceLinkTypes: (chosen || []).map((o) => o.value) });
+      await invoke('saveLinkSettings', { traceLinkTypes: (chosen || []).map((o) => o.value), directions: dirs });
       setMsg('Saved. Press "Re-run checks" to apply.');
     } catch (e) {
       setMsg(e.message || String(e));
@@ -55,6 +57,31 @@ const LinkSettings = () => {
         onChange={(v) => setChosen(v || [])}
         isDisabled={!data.canChange}
       />
+      <Text>Direction: by default the higher trace level is the upstream end and the link wording is not read. For directional link types you can say which side of the wording is upstream; links written the other way are then reported.</Text>
+      {(chosen || []).map((o) => {
+        const t = data.types.find((x) => x.name === o.value) || { inward: '', outward: '' };
+        if (t.inward === t.outward) {
+          return <Text key={o.value}>{o.value}: reads the same both ways ("{t.outward}"), so the trace levels decide the direction.</Text>;
+        }
+        const options = [
+          { label: 'Not directional (use trace levels)', value: 'level' },
+          { label: `Upstream "${t.outward}" downstream`, value: 'outward' },
+          { label: `Upstream "${t.inward}" downstream`, value: 'inward' },
+        ];
+        return (
+          <Inline key={o.value} space="space.100" alignBlock="center">
+            <Text>{o.value}</Text>
+            <Box xcss={{ width: '320px' }}>
+              <Select
+                options={options}
+                value={options.find((x) => x.value === (dirs[o.value] || 'level'))}
+                onChange={(v) => setDirs({ ...dirs, [o.value]: v.value })}
+                isDisabled={!data.canChange}
+              />
+            </Box>
+          </Inline>
+        );
+      })}
       {data.canChange
         ? <Button onClick={save}>Save link types</Button>
         : <Text>Only project or Jira administrators can change this.</Text>}

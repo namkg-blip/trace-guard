@@ -31,7 +31,7 @@ const TEST_RESULTS = ['pass', 'fail', ''];
 
 // Default trace link types, chosen conservatively: only names that mean a trace relation.
 // Project and Jira admins can pick other types on the project page.
-export const DEFAULT_TRACE_LINK = /relat|trace|verif|implement|satisf|refin|deriv|cover/i;
+export const DEFAULT_TRACE_LINK = /(relat|trace|verif|implement|satisf|refin|deriv|cover)/i;
 // Never trace links, even if a name above would match (for example "is cloned by relates").
 export const NON_TRACE_LINK = /block|duplicat|clone|split/i;
 const isDefaultTrace = (name) => DEFAULT_TRACE_LINK.test(name || '') && !NON_TRACE_LINK.test(name || '');
@@ -89,19 +89,33 @@ function statusCategory(fields) {
 const cfgKey = (projectKey) => `cfg:${projectKey}`;
 
 export async function getSettings(projectKey) {
-  return (await kvs.get(cfgKey(projectKey))) || { traceLinkTypes: null };
+  return (await kvs.get(cfgKey(projectKey))) || { traceLinkTypes: null, directions: {} };
 }
 
-/** traceLinkTypes: array of link type names, or null for the default rule. */
-export async function saveSettings(projectKey, traceLinkTypes) {
-  const value = { traceLinkTypes: Array.isArray(traceLinkTypes) && traceLinkTypes.length ? traceLinkTypes : null };
+// How a link type's wording maps to the trace direction:
+//  'level'   - not directional; the higher level is upstream (default)
+//  'outward' - the issue on the outward side ("A <outward wording> B": A) is upstream
+//  'inward'  - the issue on the inward side is upstream
+export const DIRECTIONS = ['level', 'outward', 'inward'];
+
+/**
+ * traceLinkTypes: array of link type names, or null for the default rule.
+ * directions: { [linkTypeName]: 'level' | 'outward' | 'inward' }.
+ */
+export async function saveSettings(projectKey, traceLinkTypes, directions = {}) {
+  const clean = {};
+  for (const [name, d] of Object.entries(directions || {})) if (DIRECTIONS.includes(d) && d !== 'level') clean[name] = d;
+  const value = {
+    traceLinkTypes: Array.isArray(traceLinkTypes) && traceLinkTypes.length ? traceLinkTypes : null,
+    directions: clean,
+  };
   await kvs.set(cfgKey(projectKey), value);
   return value;
 }
 
 export async function listLinkTypes() {
   const res = await jira('GET', route`/rest/api/3/issueLinkType`);
-  return (res.issueLinkTypes || []).map((t) => ({ name: t.name, defaultTrace: isDefaultTrace(t.name) }));
+  return (res.issueLinkTypes || []).map((t) => ({ name: t.name, inward: t.inward, outward: t.outward, defaultTrace: isDefaultTrace(t.name) }));
 }
 
 function linkTypeFilter(settings) {
@@ -161,7 +175,7 @@ const projectOf = (key) => String(key).split('-')[0];
  * Links to issues in other projects are recorded on the node (externalLinks), so the
  * engine can say "traced outside this project" instead of "orphan".
  */
-function toLinks(issues, byKey, projectKey, isTraceType) {
+function toLinks(issues, byKey, projectKey, isTraceType, directions = {}) {
   const rank = (k) => LEVELS.indexOf(byKey.get(k).level);
   const seen = new Set();
   const links = [];
@@ -178,11 +192,25 @@ function toLinks(issues, byKey, projectKey, isTraceType) {
       let from = issue.key;
       let to = other;
       if (rank(from) === rank(to)) continue; // same-level links are not trace links
+      // Which end the link wording says is upstream, if the project declared a direction for this type.
+      // "issue -[outward]-> other" when Jira gives us l.outwardIssue; otherwise "other -[outward]-> issue".
+      const typeName = l.type ? l.type.name : '';
+      // A symmetric type ("relates to" both ways) has no direction to read.
+      const symmetric = l.type && l.type.inward === l.type.outward;
+      const dir = symmetric ? null : directions[typeName];
+      let declaredFrom = null;
+      if (dir === 'outward' || dir === 'inward') {
+        const outwardSide = l.outwardIssue ? issue.key : other;
+        const inwardSide = l.outwardIssue ? other : issue.key;
+        declaredFrom = dir === 'outward' ? outwardSide : inwardSide;
+      }
       if (rank(from) > rank(to)) [from, to] = [to, from];
       const id = `${from}|${to}`;
       if (seen.has(id)) continue;
       seen.add(id);
-      links.push({ from, to, linkType: l.type ? l.type.name : '' });
+      // The graph always follows levels, so the other rules stay meaningful; a link written the
+      // other way round from its declared direction is reported as a finding.
+      links.push({ from, to, linkType: typeName, reversed: declaredFrom !== null && declaredFrom !== from });
     }
   }
   return links;
@@ -235,7 +263,7 @@ export async function loadProject(projectKey, options = {}) {
   }
   const nodes = issues.map(toNode).filter((n) => n.level);
   const byKey = new Map(nodes.map((n) => [n.key, n]));
-  const links = toLinks(issues.filter((i) => byKey.has(i.key)), byKey, projectKey, linkTypeFilter(settings));
+  const links = toLinks(issues.filter((i) => byKey.has(i.key)), byKey, projectKey, linkTypeFilter(settings), (settings && settings.directions) || {});
 
   const acks = await loadAcks(projectKey);
   if (createBaselines) {
@@ -277,7 +305,7 @@ async function loadNeighbourhood(issueKey) {
   const issues = [me, ...others];
   const nodes = issues.map(toNode).filter((n) => n.level);
   const byKey = new Map(nodes.map((n) => [n.key, n]));
-  const links = byKey.has(issueKey) ? toLinks([me], byKey, projectKey, linkTypeFilter(settings)) : [];
+  const links = byKey.has(issueKey) ? toLinks([me], byKey, projectKey, linkTypeFilter(settings), (settings && settings.directions) || {}) : [];
   return { projectKey, nodes, byKey, links };
 }
 

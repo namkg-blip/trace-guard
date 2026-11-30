@@ -44,6 +44,7 @@ const RULE_TITLE = {
   'test-open': 'Test not completed',
   'test-not-passed': 'Test not passed',
   'test-not-specific': 'Test not specific to this requirement',
+  'link-direction': 'Link points the wrong way'
 };
 
 const IssueLink = ({ k }) => <Link href={`/browse/${k}`}>{k}</Link>;

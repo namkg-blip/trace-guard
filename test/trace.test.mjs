@@ -461,3 +461,12 @@ test('a reclassified issue makes its links need review again', () => {
   assert.deepEqual(rules(f, 'TSR-1'), ['suspect']);
   assert.match(f[0].message, /classification/);
 });
+
+test('a link written against its declared direction is reported, the trace still follows levels', () => {
+  const m = clean();
+  m.links = m.links.map((l) => (l.to === 'TSR-1' ? { ...l, linkType: 'Implements', reversed: true } : l));
+  const f = analyze(m);
+  assert.deepEqual(rules(f, 'TSR-1'), ['link-direction']);
+  assert.equal(f[0].severity, 'medium');
+  assert.equal(f.filter((x) => x.rule !== 'link-direction').length, 0);
+});

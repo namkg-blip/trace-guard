@@ -327,6 +327,14 @@ export function analyze({ nodes, links, acks = {} }) {
     }
   }
 
+  // R9 link written against the direction the project declared for its link type
+  for (const l of links) {
+    if (l.reversed && g.byKey.has(l.from) && g.byKey.has(l.to)) {
+      add('link-direction', 'medium', l.to, [l.from],
+        `The "${l.linkType}" link between ${l.from} and ${l.to} points the other way from the direction set for this link type; ${l.from} is the higher level, so it should be the upstream end.`);
+    }
+  }
+
   // R8 decomposition must come in valid pairs under the same parent.
   // The pair is checked against the parent's own rating, so a B(D) parent may split into A(D) + A(D)
   // or B(D) + QM(D). A child that only repeats a decomposed parent's notation, with no other
